@@ -249,8 +249,8 @@ pub fn ThemeChoice.palette(choice: ThemeChoice) -> Palette {
         },
         ThemeChoice.SolarizedLight => Palette {
             mode: ui.tokens.Theme.Light,
-            sunken: 0xeee8d5, base: 0xfdf6e3, raised: 0xfff6dd, overlay: 0xffffff, selected: 0xe8e0c8,
-            text: 0x073642, quiet: 0x586d74, faint: 0x758686, accent: 0xb84414, link: 0x1e6fa7, ok: 0x647000, warn: 0x896400, danger: 0xc0271f,
+            sunken: 0xfffaf0, base: 0xf3e5c3, raised: 0xf7ecd2, overlay: 0xffffff, selected: 0xd9c9a3,
+            text: 0x073642, quiet: 0x50636a, faint: 0x6c7b7b, accent: 0xa73e12, link: 0x1b6597, ok: 0x5c6600, warn: 0x7c5b00, danger: 0xb9261e,
         },
     }
 }
@@ -304,43 +304,84 @@ priv fn palette256(r: u8, g: u8, b: u8) -> u8 {
     }
 }
 
-/// The ANSI 16-colour index nearest to an RGB colour: greys by average
-/// lightness, otherwise the dominant channels (bright when the peak
-/// channel is strong).
+/// The ANSI 16-colour index for a ground (surface tone): sixteen
+/// colours have no subtle dark shades, so grounds map by lightness
+/// alone — black, bright black, white, bright white — like the built-in
+/// themes, keeping large areas calm instead of vivid hue fields.
+priv fn palette16_ground(r: u8, g: u8, b: u8) -> u8 {
+    let avg = (r.to_u64() + g.to_u64() + b.to_u64()) / 3
+    if avg < 48 { return 0 }
+    if avg < 110 { return 8 }
+    if avg < 180 { return 7 }
+    15
+}
+
+/// The ANSI 16-colour index for an ink: near-grey colours map by
+/// lightness, saturated ones keep their hue (channels at or above the
+/// mid-range, bright when the colour is both strong and light). Very
+/// dark colours need stronger saturation to count as coloured, so
+/// near-black blues stay black instead of turning blue.
 priv fn palette16(r: u8, g: u8, b: u8) -> u8 {
     let (rv, gv, bv) = (r.to_u64(), g.to_u64(), b.to_u64())
     let mx = std.num.max<u64>(rv, std.num.max<u64>(gv, bv))
     let mn = std.num.min<u64>(rv, std.num.min<u64>(gv, bv))
-    if mx - mn <= 24 {
-        let avg = (rv + gv + bv) / 3
-        if avg < 56 { return 0 }
-        if avg < 144 { return 8 }
-        if avg < 216 { return 7 }
+    let avg = (rv + gv + bv) / 3
+    if mx == 0 { return 0 }
+    let saturated = if mx < 64 {
+        (mx - mn) * 2 >= mx
+    } else {
+        (mx - mn) * 4 >= mx
+    }
+    if !saturated {
+        if avg < 48 { return 0 }
+        if avg < 128 { return 8 }
+        if avg < 200 { return 7 }
         return 15
     }
-    let bits: u64 = (if rv > 127 { 1 } else { 0 }) + (if gv > 127 { 2 } else { 0 }) + (if bv > 127 { 4 } else { 0 })
-    let code = if mx > 192 { bits + 8 } else { bits }
+    let mid = mn + (mx - mn) / 2
+    let bits: u64 = (if rv >= mid { 1 } else { 0 }) + (if gv >= mid { 2 } else { 0 }) + (if bv >= mid { 4 } else { 0 })
+    let code = if mx > 192 && avg > 128 { bits + 8 } else { bits }
     code.to_u8()
 }
 
-/// One palette colour packed for a terminal colour depth.
-priv fn palette_packed(hex: u32, depth: std.sys.ColorDepth) -> ui.tokens.PackedColor {
+/// One palette colour packed for a terminal colour depth. Grounds and
+/// inks quantize differently at 16 colours (see `palette16_ground`).
+priv fn palette_packed(hex: u32, depth: std.sys.ColorDepth, ink: bool) -> ui.tokens.PackedColor {
     let r = ((hex >> 16u32) & 0xffu32).to_u8()
     let g = ((hex >> 8u32) & 0xffu32).to_u8()
     let b = (hex & 0xffu32).to_u8()
     match depth {
         .Truecolor => ui.tokens.PackedColor.rgb(r, g, b),
         .C256 => ui.tokens.PackedColor.palette(palette256(r, g, b)),
-        .C16 => ui.tokens.PackedColor.ansi(palette16(r, g, b)),
+        .C16 => ui.tokens.PackedColor.ansi(if ink { palette16(r, g, b) } else { palette16_ground(r, g, b) }),
         .Mono => ui.tokens.PackedColor.default(),
     }
 }
 
 priv fn palette_pen(hex: u32, depth: std.sys.ColorDepth, bold: bool) -> tui.InkPen {
     tui.InkPen {
-        foreground: palette_packed(hex, depth),
+        foreground: palette_packed(hex, depth, true),
         attributes: if bold { ui.tokens.ATTR_BOLD } else { 0u16 },
     }
+}
+
+/// How many of the twelve main roles (four grounds, eight inks) differ
+/// between two resolved themes.
+priv fn theme_diffs(a: tui.Theme, b: tui.Theme) -> u64 {
+    let diffs: u64 = 0
+    if a.base != b.base { diffs += 1 }
+    if a.raised != b.raised { diffs += 1 }
+    if a.overlay != b.overlay { diffs += 1 }
+    if a.selected != b.selected { diffs += 1 }
+    if a.text.foreground != b.text.foreground { diffs += 1 }
+    if a.quiet.foreground != b.quiet.foreground { diffs += 1 }
+    if a.faint.foreground != b.faint.foreground { diffs += 1 }
+    if a.accent.foreground != b.accent.foreground { diffs += 1 }
+    if a.link.foreground != b.link.foreground { diffs += 1 }
+    if a.ok.foreground != b.ok.foreground { diffs += 1 }
+    if a.warn.foreground != b.warn.foreground { diffs += 1 }
+    if a.danger.foreground != b.danger.foreground { diffs += 1 }
+    diffs
 }
 
 priv fn linear_channel(v: u64) -> f64 {
@@ -377,11 +418,11 @@ pub fn ThemeChoice.resolve(choice: ThemeChoice, depth: std.sys.ColorDepth) -> tu
     let faint = palette_pen(pal.faint, depth, false)
     let accent = palette_pen(pal.accent, depth, false)
     tui.Theme {
-        sunken: palette_packed(pal.sunken, depth),
-        base: palette_packed(pal.base, depth),
-        raised: palette_packed(pal.raised, depth),
-        overlay: palette_packed(pal.overlay, depth),
-        selected: palette_packed(pal.selected, depth),
+        sunken: palette_packed(pal.sunken, depth, false),
+        base: palette_packed(pal.base, depth, false),
+        raised: palette_packed(pal.raised, depth, false),
+        overlay: palette_packed(pal.overlay, depth, false),
+        selected: palette_packed(pal.selected, depth, false),
         text: palette_pen(pal.text, depth, false),
         title: palette_pen(pal.text, depth, true),
         quiet: palette_pen(pal.quiet, depth, false),
@@ -3989,10 +4030,15 @@ test "palettes resolve to distinct themes at every depth" {
     assert palette256(0, 0, 0) == 16
     assert palette256(255, 255, 255) == 231
     assert palette256(128, 128, 128) == 244
-    assert palette16(255, 0, 0) == 9
-    assert palette16(0, 200, 0) == 10
+    assert palette16(255, 0, 0) == 1
+    assert palette16(0, 200, 0) == 2
+    assert palette16(255, 128, 128) == 9
     assert palette16(30, 34, 39) == 0
+    assert palette16(46, 52, 64) == 4
     assert palette16(240, 240, 240) == 15
+    assert palette16_ground(15, 18, 22) == 0
+    assert palette16_ground(46, 52, 64) == 8
+    assert palette16_ground(217, 201, 163) == 15
     let c256 = ThemeChoice.Gruvbox.resolve(.C256)
     assert c256.base == ui.tokens.PackedColor.palette(palette256(0x28, 0x28, 0x28))
     let mono = ThemeChoice.Nord.resolve(.Mono)
@@ -4030,6 +4076,26 @@ test "every palette meets its contrast floors" {
         assert contrast_ok(pal.warn, pal.overlay, 4.5, "$slug warn/overlay")
         assert contrast_ok(pal.danger, pal.base, 4.5, "$slug danger/base")
         assert contrast_ok(pal.danger, pal.overlay, 4.5, "$slug danger/overlay")
+    }
+}
+
+test "palettes stay distinct at reduced colour depths" {
+    // At 256 and 16 colours, quantization used to collapse whole
+    // palettes together (dark bases all black; the two light palettes
+    // both white-on-black). Any two palettes must still differ in at
+    // least three of the twelve main roles at those depths. (Mono has
+    // no colours to differ in and is exempt.)
+    let depths: [std.sys.ColorDepth; 2] = [.C256, .C16]
+    for depth in depths {
+        for i in 0..THEME_CHOICES.len() {
+            for j in i + 1..THEME_CHOICES.len() {
+                let diffs = theme_diffs(THEME_CHOICES[i].resolve(depth), THEME_CHOICES[j].resolve(depth))
+                if diffs < 3 {
+                    dbg("palettes ${THEME_CHOICES[i].slug()} vs ${THEME_CHOICES[j].slug()} differ in $diffs roles at $depth")
+                }
+                assert diffs >= 3
+            }
+        }
     }
 }
 
