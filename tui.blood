@@ -188,6 +188,9 @@ pub fn ThemeChoice.tokens(choice: ThemeChoice) -> ui.tokens.Theme {
 /// (darkest to most raised, `selected` one step above `overlay`) and the
 /// eight text inks. Light palettes order their tones light-to-dark
 /// instead (mirrored ladder), so `selected` is the darkest ground there.
+/// Values are tuned from the canonical schemes for contrast: every ink
+/// clears its floor against the base and overlay grounds (see the
+/// contrast test), even where that means lightening a hue.
 @derive(Copy)
 pub struct Palette {
     pub mode: ui.tokens.Theme,
@@ -216,38 +219,38 @@ pub fn ThemeChoice.palette(choice: ThemeChoice) -> Palette {
         },
         ThemeChoice.SolarizedDark => Palette {
             mode: ui.tokens.Theme.Dark,
-            sunken: 0x001e26, base: 0x002b36, raised: 0x073642, overlay: 0x0a4152, selected: 0x0d4a5c,
-            text: 0x93a1a1, quiet: 0x839496, faint: 0x586e75, accent: 0xcb4b16, link: 0x268bd2, ok: 0x859900, warn: 0xb58900, danger: 0xdc322f,
+            sunken: 0x001e26, base: 0x002b36, raised: 0x073642, overlay: 0x08384a, selected: 0x0a4256,
+            text: 0xb0bbbb, quiet: 0x98a7a8, faint: 0x718c94, accent: 0xee895f, link: 0x5cabe2, ok: 0x98ae00, warn: 0xce9c00, danger: 0xeb8886,
         },
         ThemeChoice.TokyoNight => Palette {
             mode: ui.tokens.Theme.Dark,
             sunken: 0x16161e, base: 0x1a1b26, raised: 0x1f2335, overlay: 0x24283b, selected: 0x292e42,
-            text: 0xc0caf5, quiet: 0xa9b1d6, faint: 0x565f89, accent: 0x7aa2f7, link: 0x7dcfff, ok: 0x9ece6a, warn: 0xe0af68, danger: 0xf7768e,
+            text: 0xc0caf5, quiet: 0xa9b1d6, faint: 0x717ba6, accent: 0x7aa2f7, link: 0x7dcfff, ok: 0x9ece6a, warn: 0xe0af68, danger: 0xf7768e,
         },
         ThemeChoice.Gruvbox => Palette {
             mode: ui.tokens.Theme.Dark,
-            sunken: 0x1d1d1d, base: 0x282828, raised: 0x3c3836, overlay: 0x504945, selected: 0x665c54,
-            text: 0xebdbb2, quiet: 0xbdae93, faint: 0x928374, accent: 0xfe8019, link: 0x83a598, ok: 0xb8bb26, warn: 0xfabd2f, danger: 0xfb4934,
+            sunken: 0x1d1d1d, base: 0x282828, raised: 0x3c3836, overlay: 0x403a35, selected: 0x4b453e,
+            text: 0xebdbb2, quiet: 0xbdae93, faint: 0x9b8e80, accent: 0xfe9239, link: 0x97b4a9, ok: 0xb8bb26, warn: 0xfabd2f, danger: 0xfd8f82,
         },
         ThemeChoice.Nord => Palette {
             mode: ui.tokens.Theme.Dark,
-            sunken: 0x272c36, base: 0x2e3440, raised: 0x3b4252, overlay: 0x434c5e, selected: 0x4c566a,
-            text: 0xd8dee9, quiet: 0xa7b1c4, faint: 0x616e88, accent: 0x88c0d0, link: 0x81a1c1, ok: 0xa3be8c, warn: 0xebcb8b, danger: 0xbf616a,
+            sunken: 0x272c36, base: 0x2e3440, raised: 0x3b4252, overlay: 0x3f4657, selected: 0x454e61,
+            text: 0xd8dee9, quiet: 0xb5bdcd, faint: 0x949eb2, accent: 0x91c5d3, link: 0xaac0d5, ok: 0xacc598, warn: 0xebcb8b, danger: 0xe0b1b6,
         },
         ThemeChoice.Dracula => Palette {
             mode: ui.tokens.Theme.Dark,
-            sunken: 0x21222c, base: 0x282a36, raised: 0x343746, overlay: 0x44475a, selected: 0x4a4e66,
-            text: 0xf8f8f2, quiet: 0x9aa0b5, faint: 0x6272a4, accent: 0xff79c6, link: 0x8be9fd, ok: 0x50fa7b, warn: 0xf1fa8c, danger: 0xff5555,
+            sunken: 0x21222c, base: 0x282a36, raised: 0x343746, overlay: 0x363a4a, selected: 0x41455c,
+            text: 0xf8f8f2, quiet: 0xa7adbf, faint: 0x828fb6, accent: 0xff83ca, link: 0x8be9fd, ok: 0x50fa7b, warn: 0xf1fa8c, danger: 0xff8b8b,
         },
         ThemeChoice.Light => Palette {
             mode: ui.tokens.Theme.Light,
             sunken: 0xffffff, base: 0xf4f7fb, raised: 0xebeff4, overlay: 0xe2e7ed, selected: 0xd4dbe5,
-            text: 0x1e2227, quiet: 0x4e5359, faint: 0x73787f, accent: 0xc52b30, link: 0x215da5, ok: 0x206b38, warn: 0x7e4f04, danger: 0x8e3e3a,
+            text: 0x1e2227, quiet: 0x4e5359, faint: 0x73787f, accent: 0xb7282d, link: 0x215da5, ok: 0x206b38, warn: 0x7e4f04, danger: 0x8e3e3a,
         },
         ThemeChoice.SolarizedLight => Palette {
             mode: ui.tokens.Theme.Light,
             sunken: 0xeee8d5, base: 0xfdf6e3, raised: 0xfff6dd, overlay: 0xffffff, selected: 0xe8e0c8,
-            text: 0x073642, quiet: 0x586e75, faint: 0x93a1a1, accent: 0xcb4b16, link: 0x268bd2, ok: 0x6f7d00, warn: 0x926b00, danger: 0xc0271f,
+            text: 0x073642, quiet: 0x586d74, faint: 0x758686, accent: 0xb84414, link: 0x1e6fa7, ok: 0x647000, warn: 0x896400, danger: 0xc0271f,
         },
     }
 }
@@ -338,6 +341,31 @@ priv fn palette_pen(hex: u32, depth: std.sys.ColorDepth, bold: bool) -> tui.InkP
         foreground: palette_packed(hex, depth),
         attributes: if bold { ui.tokens.ATTR_BOLD } else { 0u16 },
     }
+}
+
+priv fn linear_channel(v: u64) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn rel_luminance(hex: u32) -> f64 {
+    let r = linear_channel(((hex >> 16u32) & 0xffu32).to_u64())
+    let g = linear_channel(((hex >> 8u32) & 0xffu32).to_u64())
+    let b = linear_channel((hex & 0xffu32).to_u64())
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// WCAG contrast ratio (1.0–21.0) between two `0xRRGGBB` colours.
+priv fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let (la, lb) = (rel_luminance(a), rel_luminance(b))
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn contrast_ok(ink: u32, ground: u32, floor: f64, what: str) -> bool {
+    let ratio = contrast_ratio(ink, ground)
+    if ratio < floor { dbg("contrast $what: $ratio < $floor") }
+    ratio >= floor
 }
 
 /// Resolves a palette choice to the full semantic theme the widgets
@@ -3972,6 +4000,39 @@ test "palettes resolve to distinct themes at every depth" {
     assert mono.title.attributes == ui.tokens.ATTR_BOLD
 }
 
+test "every palette meets its contrast floors" {
+    let black_white = contrast_ratio(0x000000, 0xffffff)
+    assert black_white > 20.9 && black_white < 21.1
+    let same = contrast_ratio(0x123456, 0x123456)
+    assert same > 0.999 && same < 1.001
+    for choice in THEME_CHOICES {
+        let pal = ThemeChoice.palette(choice)
+        let slug = choice.slug()
+        // Primary text is held to AAA on the base ground (the panels),
+        // and AA on the raised overlay (the modals) and selection.
+        assert contrast_ok(pal.text, pal.base, 7.0, "$slug text/base")
+        assert contrast_ok(pal.text, pal.overlay, 5.5, "$slug text/overlay")
+        assert contrast_ok(pal.text, pal.selected, 5.0, "$slug text/selected")
+        assert contrast_ok(pal.quiet, pal.base, 4.5, "$slug quiet/base")
+        assert contrast_ok(pal.quiet, pal.overlay, 4.5, "$slug quiet/overlay")
+        // Faint text and borders are tertiary, but must stay visible.
+        assert contrast_ok(pal.faint, pal.base, 3.0, "$slug faint/base")
+        assert contrast_ok(pal.faint, pal.overlay, 3.0, "$slug faint/overlay")
+        // Accent and status inks carry meaning (hints, errors, row
+        // states), so they are held to AA on both grounds.
+        assert contrast_ok(pal.accent, pal.base, 4.5, "$slug accent/base")
+        assert contrast_ok(pal.accent, pal.overlay, 4.5, "$slug accent/overlay")
+        assert contrast_ok(pal.link, pal.base, 4.5, "$slug link/base")
+        assert contrast_ok(pal.link, pal.overlay, 4.5, "$slug link/overlay")
+        assert contrast_ok(pal.ok, pal.base, 4.5, "$slug ok/base")
+        assert contrast_ok(pal.ok, pal.overlay, 4.5, "$slug ok/overlay")
+        assert contrast_ok(pal.warn, pal.base, 4.5, "$slug warn/base")
+        assert contrast_ok(pal.warn, pal.overlay, 4.5, "$slug warn/overlay")
+        assert contrast_ok(pal.danger, pal.base, 4.5, "$slug danger/base")
+        assert contrast_ok(pal.danger, pal.overlay, 4.5, "$slug danger/overlay")
+    }
+}
+
 test "theme choice reads the environment and defaults to dark" {
     provide { std.sys.Env.Test } {
         // Env.Test starts empty: no GHW_THEME means dark, never a prompt.
@@ -4016,7 +4077,7 @@ test "tui T cycles palettes and the header and frame follow" {
         app.draw { mut v => draw_view(mut state, mut v) }
         assert app.contains("Light theme")
         assert !app.contains("Dark theme")
-        assert app.ansi_str().contains("197;43;48")
+        assert app.ansi_str().contains("183;40;45")
         assert app.ansi_str().contains("244;247;251")
         assert !app.ansi_str().contains("15;18;22")
         let _ = on_event(mut state, fake_key('T'), [], sinks)
