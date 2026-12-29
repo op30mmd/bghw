@@ -1,0 +1,3437 @@
+namespace ghw
+
+/// A request for the background loader to fetch one repo's workflows.
+pub struct LoadRequest {
+    pub full_name: str,
+    pub gen: u64,
+}
+
+/// Messages delivered to the TUI event loop, including background load results.
+pub enum Msg {
+    WorkflowsLoaded { full_name: str, gen: u64, workflows: Vec<Workflow>, error: str },
+    ReposLoaded { gen: u64, repos: Vec<Repo>, append: bool, done: bool, error: str },
+    InputsLoaded { gen: u64, workflow_path: str, inputs: Vec<WorkflowInput>, error: str },
+    BranchesLoaded { gen: u64, branches: Vec<Branch>, error: str },
+    TriggerDone { gen: u64, message: str, error: str },
+    JobsLoaded { gen: u64, jobs: Vec<Job>, error: str },
+    StepLogsLoaded { gen: u64, job_id: u64, job_name: str, step_number: u64, step_name: str, lines: Vec<str>, error: str },
+    Tick,
+}
+
+/// A background fetch for the misc worker (everything except workflow lists,
+/// which keep their dedicated coalescing loader).
+pub enum MiscRequest {
+    Repos { gen: u64 },
+    Inputs { gen: u64, full_name: str, workflow_path: str },
+    Branches { gen: u64, full_name: str },
+    Trigger { gen: u64, owner: str, repo: str, workflow: str, git_ref: Option<str>, inputs: Map<str, str>, dry_run: bool },
+    AccountJobs { gen: u64, repos: Vec<Repo> },
+    StepLogs { gen: u64, full_name: str, job_id: u64, job_name: str, step_number: u64, step_name: str },
+}
+
+/// Handles for the background workers; shared (refcounted) into the update closure.
+pub struct LoadSinks {
+    pub workflows: std.sync.Sink<LoadRequest>,
+    pub misc: std.sync.Sink<MiscRequest>,
+}
+
+/// Copies both sink handles (each `share` bumps the channel refcount).
+pub fn LoadSinks.shared(s: LoadSinks) -> LoadSinks {
+    LoadSinks { workflows: s.workflows.share(), misc: s.misc.share() }
+}
+
+/// Which list has keyboard focus in normal mode.
+@derive(Copy)
+pub enum Pane {
+    Repos,
+    Workflows,
+}
+
+/// Top-level TUI mode.
+@derive(Copy)
+pub enum UiMode {
+    Normal,
+    TriggerForm,
+    InputsView,
+    RunsView,
+    LogsView,
+}
+
+/// Drill-down level inside the running-jobs window: the flat list of every
+/// running job across the account, then the selected job's steps.
+@derive(Copy)
+pub enum RunLevel {
+    Jobs,
+    Steps,
+}
+
+/// What an in-flight inputs fetch should open when it lands.
+@derive(Copy)
+pub enum InputsPurpose {
+    None,
+    ViewInputs,
+    OpenForm,
+}
+
+/// Active field in the trigger form: the free-text ref, the branch picker,
+/// or the free-text dispatch inputs.
+@derive(Copy)
+pub enum FormField {
+    Ref,
+    Branches,
+    Inputs,
+}
+
+/// Workflows already fetched for one repository.
+pub struct CachedWorkflows {
+    pub full_name: str,
+    pub workflows: Vec<Workflow>,
+}
+
+/// Complete terminal-UI state for `ghw tui`.
+pub struct GhwState {
+    pub cfg: Config,
+    pub owner_arg: Option<str>,
+    pub limit: u64,
+    pub repos: Vec<Repo>,
+    pub repo_sel: u64,
+    pub repo_scroll: u64,
+    pub workflows: Vec<Workflow>,
+    pub wf_sel: u64,
+    pub wf_scroll: u64,
+    pub cache: Vec<CachedWorkflows>,
+    pub pane: Pane,
+    pub mode: UiMode,
+    pub field: FormField,
+    pub focused_input: FormField,
+    pub ref_input: tui.TextInputState,
+    pub inputs_input: tui.TextInputState,
+    pub dry_run: bool,
+    pub status: str,
+    pub error: str,
+    pub inputs_title: str,
+    pub inputs: Vec<WorkflowInput>,
+    pub inputs_scroll: u64,
+    pub visible: u64,
+    pub cols: u64,
+    pub rows: u64,
+    pub load_gen: u64,
+    pub loading: bool,
+    pub repo_filter: tui.TextInputState,
+    pub wf_filter: tui.TextInputState,
+    pub filtering: bool,
+    pub load_pending_for: str,
+    pub loaded_for: str,
+    pub repos_gen: u64,
+    pub repos_loading: bool,
+    pub inputs_gen: u64,
+    pub inputs_loading: bool,
+    pub inputs_purpose: InputsPurpose,
+    pub branches: Vec<Branch>,
+    pub branch_sel: u64,
+    pub branch_scroll: u64,
+    pub branches_gen: u64,
+    pub branches_loading: bool,
+    pub trigger_gen: u64,
+    pub trigger_pending: bool,
+    pub run_level: RunLevel,
+    pub jobs: Vec<Job>,
+    pub job_sel: u64,
+    pub job_scroll: u64,
+    pub jobs_loading: bool,
+    pub jobs_gen: u64,
+    pub step_sel: u64,
+    pub step_scroll: u64,
+    pub log_title: str,
+    pub log_lines: Vec<str>,
+    pub log_scroll: u64,
+    pub logs_loading: bool,
+    pub logs_available: bool,
+    pub logs_gen: u64,
+    pub log_job_id: u64,
+    pub log_job_name: str,
+    pub log_step_number: u64,
+    pub log_step_name: str,
+    pub repo_idx: Vec<u64>,
+    pub repo_lower: Vec<str>,
+    pub repo_filter_seen: str,
+    pub wf_idx: Vec<u64>,
+    pub wf_lower: Vec<str>,
+    pub wf_filter_seen: str,
+}
+
+/// Creates TUI state from already-loaded repositories (no network I/O).
+pub fn GhwState.new(move cfg: Config, move repos: Vec<Repo>, owner_arg: Option<str>, limit: u64) -> GhwState {
+    let repo_lower: Vec<str> = [lower_text(repo.full_name) for repo in repos.clone()]
+    let repo_idx: Vec<u64> = []
+    for i in 0..repos.len() {
+        repo_idx.push(i)
+    }
+    GhwState {
+        cfg,
+        owner_arg: owner_arg.clone(),
+        limit,
+        repos,
+        repo_sel: 0,
+        repo_scroll: 0,
+        workflows: [],
+        wf_sel: 0,
+        wf_scroll: 0,
+        cache: [],
+        pane: Pane.Repos,
+        mode: UiMode.Normal,
+        field: FormField.Ref,
+        focused_input: FormField.Ref,
+        ref_input: tui.TextInputState.single_line(),
+        inputs_input: tui.TextInputState.single_line(),
+        dry_run: false,
+        status: "",
+        error: "",
+        inputs_title: "",
+        inputs: [],
+        inputs_scroll: 0,
+        visible: 10,
+        cols: 80,
+        rows: 24,
+        load_gen: 0,
+        loading: false,
+        repo_filter: tui.TextInputState.single_line(),
+        wf_filter: tui.TextInputState.single_line(),
+        filtering: false,
+        load_pending_for: "",
+        loaded_for: "",
+        repos_gen: 0,
+        repos_loading: false,
+        inputs_gen: 0,
+        inputs_loading: false,
+        inputs_purpose: InputsPurpose.None,
+        branches: [],
+        branch_sel: 0,
+        branch_scroll: 0,
+        branches_gen: 0,
+        branches_loading: false,
+        trigger_gen: 0,
+        trigger_pending: false,
+        run_level: RunLevel.Jobs,
+        jobs: [],
+        job_sel: 0,
+        job_scroll: 0,
+        jobs_loading: false,
+        jobs_gen: 0,
+        step_sel: 0,
+        step_scroll: 0,
+        log_title: "",
+        log_lines: [],
+        log_scroll: 0,
+        logs_loading: false,
+        logs_available: false,
+        logs_gen: 0,
+        log_job_id: 0,
+        log_job_name: "",
+        log_step_number: 0,
+        log_step_name: "",
+        repo_idx,
+        repo_lower,
+        repo_filter_seen: "",
+        wf_idx: [],
+        wf_lower: [],
+        wf_filter_seen: "",
+    }
+}
+
+/// Parses comma-separated `KEY=VALUE` text from the trigger form.
+pub fn parse_input_list(text: str) -> Map<str, str> fails { Failure } {
+    let args: Vec<str> = []
+    for part in text.split(",") {
+        let trimmed = part.trim()
+        if trimmed.len() > 0 {
+            args.push(trimmed.clone())
+        }
+    }
+    parse_input_pairs(args)?
+}
+
+priv fn lower_text(text: str) -> str {
+    let src: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b: u8 = src[i]
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    try {
+        std.text.from_utf8(out)?
+    } catch {
+        std.Malformed { .. } => text.clone(),
+    }
+}
+
+/// Rebuilds the cached lowercased repo names and visible indices. Called only
+/// when the repo list or filter text actually changes, never per frame.
+priv fn refresh_repo_cache(mut s: GhwState) {
+    let query = lower_text(s.repo_filter.text())
+    s.repo_filter_seen = s.repo_filter.text().clone()
+    s.repo_lower = []
+    s.repo_idx = []
+    for i in 0..s.repos.len() {
+        let lowered = lower_text(s.repos[i].full_name.clone())
+        if query.len() == 0 || lowered.contains(query) {
+            s.repo_idx.push(i)
+        }
+        s.repo_lower.push(lowered)
+    }
+}
+
+/// Rebuilds the cached lowercased workflow names and visible indices.
+priv fn refresh_wf_cache(mut s: GhwState) {
+    let query = lower_text(s.wf_filter.text())
+    s.wf_filter_seen = s.wf_filter.text().clone()
+    s.wf_lower = []
+    s.wf_idx = []
+    for i in 0..s.workflows.len() {
+        let lowered = lower_text("${s.workflows[i].name} ${s.workflows[i].path}")
+        if query.len() == 0 || lowered.contains(query) {
+            s.wf_idx.push(i)
+        }
+        s.wf_lower.push(lowered)
+    }
+}
+
+/// Indices into `repos` matching the repo filter (identity when empty).
+/// Serves the cache rebuilt by `refresh_repo_cache`; recomputes only if the
+/// cache is stale (list or filter changed without a refresh).
+pub fn repo_visible_indices(s: GhwState) -> Vec<u64> {
+    if s.repo_filter_seen == s.repo_filter.text() && s.repo_lower.len() == s.repos.len() {
+        return s.repo_idx.clone()
+    }
+    let query = lower_text(s.repo_filter.text())
+    let out: Vec<u64> = []
+    for i in 0..s.repos.len() {
+        let lowered = if i < s.repo_lower.len() && s.repo_lower.len() == s.repos.len() {
+            s.repo_lower[i].clone()
+        } else {
+            lower_text(s.repos[i].full_name.clone())
+        }
+        if query.len() == 0 || lowered.contains(query) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Indices into `workflows` matching the workflow filter (identity when empty).
+pub fn wf_visible_indices(s: GhwState) -> Vec<u64> {
+    if s.wf_filter_seen == s.wf_filter.text() && s.wf_lower.len() == s.workflows.len() {
+        return s.wf_idx.clone()
+    }
+    let query = lower_text(s.wf_filter.text())
+    let out: Vec<u64> = []
+    for i in 0..s.workflows.len() {
+        let lowered = if i < s.wf_lower.len() && s.wf_lower.len() == s.workflows.len() {
+            s.wf_lower[i].clone()
+        } else {
+            lower_text("${s.workflows[i].name} ${s.workflows[i].path}")
+        }
+        if query.len() == 0 || lowered.contains(query) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn selected_repo_idx(s: GhwState) -> Option<u64> {
+    repo_visible_indices(s).get_cloned(s.repo_sel)
+}
+
+priv fn selected_workflow_idx(s: GhwState) -> Option<u64> {
+    wf_visible_indices(s).get_cloned(s.wf_sel)
+}
+
+priv fn selected_repo(s: GhwState) -> Option<Repo> {
+    match selected_repo_idx(s) {
+        .Some(i) => s.repos.get_cloned(i),
+        .None => .None,
+    }
+}
+
+priv fn selected_workflow(s: GhwState) -> Option<Workflow> {
+    match selected_workflow_idx(s) {
+        .Some(i) => s.workflows.get_cloned(i),
+        .None => .None,
+    }
+}
+
+priv fn selected_job_idx(s: GhwState) -> Option<u64> {
+    if s.jobs.len() == 0 || s.job_sel >= s.jobs.len() { return .None }
+    .Some(s.job_sel)
+}
+
+priv fn selected_step(s: GhwState) -> Option<Step> {
+    match selected_job_idx(s) {
+        .Some(ji) => {
+            let steps = s.jobs[ji].steps.clone()
+            if steps.len() == 0 || s.step_sel >= steps.len() { return .None }
+            steps.get_cloned(s.step_sel)
+        },
+        .None => .None,
+    }
+}
+
+priv fn cached_workflows(s: GhwState, full_name: str) -> Option<Vec<Workflow>> {
+    for entry in s.cache {
+        if entry.full_name == full_name {
+            return .Some(entry.workflows.clone())
+        }
+    }
+    .None
+}
+
+/// Starts (or serves from cache) loading workflows for the selected repo.
+/// Never blocks: a cache miss enqueues a background load and clears the
+/// workflow list immediately, so a stale repo's workflows can never be acted on.
+/// Requests for the repo already loading (or already shown) are dropped instead
+/// of queueing a duplicate fetch per keystroke.
+priv fn request_workflows_load(mut s: GhwState, sinks: LoadSinks) {
+    let idx = match selected_repo_idx(s) {
+        .Some(i) => i,
+        .None => {
+            s.loading = false
+            s.load_pending_for = ""
+            s.loaded_for = ""
+            s.workflows = []
+            s.wf_sel = 0
+            s.wf_scroll = 0
+            refresh_wf_cache(mut s)
+            return
+        },
+    }
+    let full_name = s.repos[idx].full_name.clone()
+    if s.loading && s.load_pending_for == full_name { return }
+    if !s.loading && s.loaded_for == full_name {
+        match cached_workflows(s, full_name) {
+            .Some(cached) => {
+                s.workflows = cached
+                refresh_wf_cache(mut s)
+                return
+            },
+            .None => (),
+        }
+    }
+    s.workflows = []
+    s.wf_sel = 0
+    s.wf_scroll = 0
+    refresh_wf_cache(mut s)
+    if cached_workflows(s, full_name) is .Some(cached) {
+        s.workflows = cached
+        s.loaded_for = full_name
+        s.loading = false
+        s.load_pending_for = ""
+        refresh_wf_cache(mut s)
+        return
+    }
+    s.load_gen += 1
+    s.loading = true
+    s.load_pending_for = full_name.clone()
+    let req = LoadRequest { full_name, gen: s.load_gen }
+    match sinks.workflows.try_send(move req) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.loading = false
+            s.load_pending_for = ""
+            s.error = "could not queue workflow load"
+        },
+    }
+}
+
+priv fn clamp_repo_sel(mut s: GhwState, sinks: LoadSinks, preserve: Option<str>) {
+    refresh_repo_cache(mut s)
+    let indices = repo_visible_indices(s)
+    if indices.len() == 0 {
+        s.repo_sel = 0
+    } else {
+        let found: Option<u64> = .None
+        match preserve {
+            .Some(name) => {
+                for pos in 0..indices.len() {
+                    if s.repos[indices[pos]].full_name == name {
+                        found = .Some(pos)
+                    }
+                }
+            },
+            .None => (),
+        }
+        s.repo_sel = match found {
+            .Some(pos) => pos,
+            .None => if s.repo_sel >= indices.len() { indices.len() - 1 } else { s.repo_sel },
+        }
+    }
+    request_workflows_load(mut s, sinks)
+}
+
+priv fn set_repo_sel(mut s: GhwState, target: u64, sinks: LoadSinks) {
+    let len = repo_visible_indices(s).len()
+    if len == 0 { return }
+    let clamped = if target >= len { len - 1 } else { target }
+    if clamped == s.repo_sel { return }
+    s.repo_sel = clamped
+    request_workflows_load(mut s, sinks)
+}
+
+priv fn step_repo(mut s: GhwState, delta: i64, sinks: LoadSinks) {
+    let len = repo_visible_indices(s).len()
+    if len == 0 { return }
+    let target = std.num.clamp<i64>(s.repo_sel.to_i64() + delta, 0, len.to_i64() - 1)
+    set_repo_sel(mut s, target.to_u64(), sinks)
+}
+
+priv fn step_workflow(mut s: GhwState, delta: i64) {
+    let len = wf_visible_indices(s).len()
+    if len == 0 { return }
+    s.wf_sel = std.num.clamp<i64>(s.wf_sel.to_i64() + delta, 0, len.to_i64() - 1).to_u64()
+}
+
+/// Points the branch picker cursor at the branch the ref field currently
+/// names (the seeded default branch, usually), without changing the text.
+priv fn sync_branch_sel_to_ref(mut s: GhwState) {
+    s.branch_sel = 0
+    for i in 0..s.branches.len() {
+        if s.branches[i].name == s.ref_input.text() {
+            s.branch_sel = i
+        }
+    }
+    s.branch_scroll = window_start(s.branch_scroll, s.branch_sel, s.branches.len(), 3)
+}
+
+/// Selects a branch in the picker and copies its name into the ref field.
+priv fn select_branch(mut s: GhwState, idx: u64) {
+    if idx >= s.branches.len() { return }
+    s.branch_sel = idx
+    s.branch_scroll = window_start(s.branch_scroll, idx, s.branches.len(), 3)
+    s.ref_input.set_text(s.branches[idx].name.clone())
+}
+
+priv fn step_branch(mut s: GhwState, delta: i64) {
+    if s.branches.len() == 0 { return }
+    let idx = std.num.clamp<i64>(s.branch_sel.to_i64() + delta, 0, s.branches.len().to_i64() - 1).to_u64()
+    select_branch(mut s, idx)
+}
+
+/// Which main panel a terminal column belongs to (the two panels split the
+/// width evenly, so the left half is Repos and the right half Workflows).
+priv fn pane_at_col(s: GhwState, col: u64) -> Pane {
+    if col < s.cols / 2 { Pane.Repos } else { Pane.Workflows }
+}
+
+/// First content row of a main panel: root padding (1) + header (1) + gap (1)
+/// + panel border, title, and divider (3), plus the 3-row bordered filter
+/// input when that pane is filtering.
+priv fn pane_first_row(s: GhwState, pane: Pane) -> u64 {
+    let filter_row = if s.filtering {
+        match (pane, s.pane) {
+            (Pane.Repos, Pane.Repos) => 3,
+            (Pane.Workflows, Pane.Workflows) => 3,
+            _ => 0,
+        }
+    } else {
+        0
+    }
+    6 + filter_row
+}
+
+/// Whether the trigger form uses its spaced layout (blank rows between
+/// groups, 27-row modal); shorter terminals keep the compact 24-row form.
+priv fn trigger_spaced(s: GhwState) -> bool {
+    s.rows >= 27
+}
+
+/// Top screen row of the trigger-form modal, centered in the terminal
+/// (pinned to the top edge on terminals too short for it).
+priv fn trigger_modal_top(s: GhwState) -> u64 {
+    if trigger_spaced(s) {
+        (s.rows - 27) / 2
+    } else if s.rows > 24 {
+        (s.rows - 24) / 2
+    } else {
+        0
+    }
+}
+
+/// Which trigger-form field covers a screen row: inside the modal the
+/// border, title, and divider take 3 rows before the body (repo, workflow,
+/// availability, ref label + 3-row box, branch label + 3 rows, inputs label
+/// + 3-row box, …) — plus one blank spacer row before each group after the
+/// first in the spaced layout. Compact: ref 6–9, branches 10–13, inputs
+/// 14–17 rows below the modal's top edge; spaced: 7–10, 12–15, and 17–20.
+priv fn form_field_at_row(s: GhwState, col: u64, row: u64) -> Option<FormField> {
+    if s.cols > 56 {
+        let left = (s.cols - 56) / 2
+        if col < left || col >= left + 56 { return .None }
+    }
+    let spaced = trigger_spaced(s)
+    let ref_shift: u64 = if spaced { 1 } else { 0 }
+    let branch_shift: u64 = if spaced { 2 } else { 0 }
+    let input_shift: u64 = if spaced { 3 } else { 0 }
+    let top = trigger_modal_top(s)
+    if row >= top + 6 + ref_shift && row <= top + 9 + ref_shift {
+        .Some(FormField.Ref)
+    } else if row >= top + 10 + branch_shift && row <= top + 13 + branch_shift {
+        .Some(FormField.Branches)
+    } else if row >= top + 14 + input_shift && row <= top + 17 + input_shift {
+        .Some(FormField.Inputs)
+    } else {
+        .None
+    }
+}
+
+/// The branch-picker index on a screen row, when the row is one of the
+/// picker's three visible rows.
+priv fn branch_row_at(s: GhwState, col: u64, row: u64) -> Option<u64> {
+    if s.cols > 56 {
+        let left = (s.cols - 56) / 2
+        if col < left || col >= left + 56 { return .None }
+    }
+    let top = trigger_modal_top(s)
+    let first_row = top + 11 + if trigger_spaced(s) { 2 } else { 0 }
+    if row >= first_row && row <= first_row + 2 {
+        let idx = s.branch_scroll + (row - first_row)
+        if idx < s.branches.len() { .Some(idx) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Whether a screen row is one of the branch picker's three rows (regardless
+/// of whether a branch is shown on it).
+priv fn branch_zone_row(s: GhwState, row: u64) -> bool {
+    let top = trigger_modal_top(s)
+    let first_row = top + 11 + if trigger_spaced(s) { 2 } else { 0 }
+    row >= first_row && row <= first_row + 2
+}
+
+/// Handles a left press on the main lists: clicking a row focuses its pane
+/// and selects the row; clicking the already-selected row of the active
+/// pane activates it like Enter (Repos → Workflows pane, Workflows → the
+/// trigger form). Clicks elsewhere in a panel just focus that pane.
+priv fn on_click_normal(mut s: GhwState, col: u64, row: u64, sinks: LoadSinks) -> tui.Action {
+    let pane = pane_at_col(s, col)
+    let switching = match (s.pane, pane) {
+        (Pane.Repos, Pane.Workflows) => true,
+        (Pane.Workflows, Pane.Repos) => true,
+        _ => false,
+    }
+    if switching { s.filtering = false }
+    let first = pane_first_row(s, pane)
+    match pane {
+        Pane.Repos => {
+            let indices = repo_visible_indices(s)
+            if row >= first && row < first + s.visible {
+                let idx = s.repo_scroll + (row - first)
+                if idx < indices.len() {
+                    let was_selected = idx == s.repo_sel
+                    let was_active = s.pane is .Repos
+                    s.pane = Pane.Repos
+                    if was_selected && was_active {
+                        s.filtering = false
+                        s.pane = Pane.Workflows
+                    } else {
+                        set_repo_sel(mut s, idx, sinks)
+                    }
+                    return tui.Action.Redraw
+                }
+            }
+            s.pane = Pane.Repos
+            tui.Action.Redraw
+        },
+        Pane.Workflows => {
+            let indices = wf_visible_indices(s)
+            if row >= first && row < first + s.visible {
+                let idx = s.wf_scroll + (row - first)
+                if idx < indices.len() {
+                    let was_selected = idx == s.wf_sel
+                    let was_active = s.pane is .Workflows
+                    s.pane = Pane.Workflows
+                    s.wf_sel = idx
+                    if was_selected && was_active {
+                        open_trigger_form(mut s, sinks)
+                    }
+                    return tui.Action.Redraw
+                }
+            }
+            s.pane = Pane.Workflows
+            tui.Action.Redraw
+        },
+    }
+}
+
+/// Queues a background repository fetch (posted back page by page as
+/// `ReposLoaded` messages). The selection is preserved when the first page lands.
+priv fn request_repos_load(mut s: GhwState, sinks: LoadSinks, status_text: str) {
+    if s.repos_loading { return }
+    s.repos_gen += 1
+    s.repos_loading = true
+    s.status = status_text.clone()
+    match sinks.misc.try_send(MiscRequest.Repos { gen: s.repos_gen }) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.repos_loading = false
+            s.error = "could not queue repositories load"
+        },
+    }
+}
+
+priv fn refresh_repos(mut s: GhwState, sinks: LoadSinks) {
+    request_repos_load(mut s, sinks, "refreshing repositories…")
+}
+
+priv fn selected_repo_name(s: GhwState) -> Option<str> {
+    match selected_repo_idx(s) {
+        .Some(i) => .Some(s.repos[i].full_name.clone()),
+        .None => .None,
+    }
+}
+
+/// Queues a background fetch of the selected workflow's dispatch inputs.
+priv fn request_inputs_load(mut s: GhwState, sinks: LoadSinks, purpose: InputsPurpose) -> bool {
+    let repo_idx = match selected_repo_idx(s) {
+        .Some(i) => i,
+        .None => {
+            s.error = "no repository selected"
+            return false
+        },
+    }
+    let wf_idx = match selected_workflow_idx(s) {
+        .Some(i) => i,
+        .None => {
+            s.error = "no workflow selected"
+            return false
+        },
+    }
+    s.inputs_gen += 1
+    s.inputs_loading = true
+    s.inputs_purpose = purpose
+    s.status = "loading workflow inputs…"
+    let req = MiscRequest.Inputs {
+        gen: s.inputs_gen,
+        full_name: s.repos[repo_idx].full_name.clone(),
+        workflow_path: s.workflows[wf_idx].path.clone(),
+    }
+    match sinks.misc.try_send(req) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.inputs_loading = false
+            s.inputs_purpose = InputsPurpose.None
+            s.error = "could not queue inputs load"
+            return false
+        },
+    }
+    true
+}
+
+/// Queues a fetch of the selected repository's branches for the trigger
+/// form's branch picker.
+priv fn request_branches_load(mut s: GhwState, sinks: LoadSinks) {
+    let full_name = match selected_repo_name(s) {
+        .Some(n) => n,
+        .None => {
+            s.error = "no repository selected"
+            return
+        },
+    }
+    s.branches_gen += 1
+    s.branches_loading = true
+    s.branches = []
+    s.branch_sel = 0
+    s.branch_scroll = 0
+    match sinks.misc.try_send(MiscRequest.Branches { gen: s.branches_gen, full_name }) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.branches_loading = false
+            s.error = "could not queue branches load"
+        },
+    }
+}
+
+/// Queues a fetch of every running job across the whole account: all loaded
+/// repositories (the repo-pane selection and filter do not narrow this), each
+/// scanned for its active runs' unfinished jobs.
+priv fn request_account_jobs_load(mut s: GhwState, sinks: LoadSinks) {
+    if s.repos.len() == 0 {
+        s.error = "no repositories loaded"
+        return
+    }
+    if s.jobs_loading { return }
+    s.jobs_gen += 1
+    s.jobs_loading = true
+    match sinks.misc.try_send(MiscRequest.AccountJobs { gen: s.jobs_gen, repos: s.repos.clone() }) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.jobs_loading = false
+            s.error = "could not queue jobs load"
+        },
+    }
+}
+
+/// The repository a job in the account-wide list belongs to, when known.
+priv fn job_repo_full_name(s: GhwState, job_id: u64) -> Option<str> {
+    for job in s.jobs {
+        if job.id == job_id && job.repo_full_name.len() > 0 {
+            return .Some(job.repo_full_name.clone())
+        }
+    }
+    .None
+}
+
+priv fn request_step_logs(mut s: GhwState, sinks: LoadSinks, job_id: u64, job_name: str, step_number: u64, step_name: str, step_completed: bool) {
+    if s.logs_loading && s.log_job_id == job_id && s.log_step_number == step_number { return }
+    let new_target = job_id != s.log_job_id || step_number != s.log_step_number
+    s.log_job_id = job_id
+    s.log_job_name = job_name.clone()
+    s.log_step_number = step_number
+    s.log_step_name = step_name.clone()
+    s.log_title = "step $step_number $step_name — $job_name"
+    if new_target { s.log_scroll = 0 }
+    if !step_completed {
+        s.logs_loading = false
+        s.logs_available = false
+        s.log_lines = [
+            "Logs are not available for this step yet.",
+            "GitHub only publishes a step's log after the step completes;",
+            "this step is still running or pending. Press r to retry once it finishes.",
+        ]
+        return
+    }
+    // The job may belong to any repo in the account-wide list, not
+    // necessarily the repo pane's selection; fall back to the selection
+    // only for jobs that carry no repository.
+    let full_name = match job_repo_full_name(s, job_id) {
+        .Some(n) => n,
+        .None => match selected_repo_name(s) {
+            .Some(n) => n,
+            .None => {
+                s.error = "no repository selected"
+                return
+            },
+        },
+    }
+    s.logs_gen += 1
+    s.logs_loading = true
+    s.logs_available = false
+    s.log_lines = ["loading step logs…"]
+    match sinks.misc.try_send(MiscRequest.StepLogs {
+        gen: s.logs_gen,
+        full_name,
+        job_id,
+        job_name: job_name.clone(),
+        step_number,
+        step_name: step_name.clone(),
+    }) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.logs_loading = false
+            s.log_lines = ["Step log could not be loaded.", "could not queue log fetch"]
+        },
+    }
+}
+
+/// Fetches one load request (runs on the background loader task).
+priv fn run_load_request(cfg: Config, req: LoadRequest) -> Msg needs { http.Client } {
+    let (owner, name) = try {
+        parse_repo_slug(req.full_name)?
+    } catch {
+        Failure { message } => {
+            return Msg.WorkflowsLoaded { full_name: req.full_name.clone(), gen: req.gen, workflows: [], error: message }
+        },
+    }
+    match try_fetch_workflows(cfg, owner, name) {
+        .Ok(fetched) => Msg.WorkflowsLoaded { full_name: req.full_name.clone(), gen: req.gen, workflows: fetched, error: "" },
+        .Err(e) => Msg.WorkflowsLoaded { full_name: req.full_name.clone(), gen: req.gen, workflows: [], error: e.message.clone() },
+    }
+}
+
+/// Background loader: coalesces queued requests to the newest one, fetches it,
+/// and posts the result back to the UI thread with a wake-up.
+priv fn tui_worker_loop(work: std.sync.Channel<LoadRequest>, results: std.sync.Sink<Msg>, waker: terminal.Waker, cfg: Config) needs { http.Client, terminal.TermWakeSys } {
+    loop {
+        let first = try {
+            work.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        let current = first
+        loop {
+            match work.try_recv() {
+                .Ok(newer) => current = newer,
+                .Err(_) => break,
+            }
+        }
+        let msg = run_load_request(cfg, current)
+        match results.send(move msg) {
+            .Ok(()) => {
+                let _ = waker.wake()
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Executes one misc request, returning the messages to post to the UI thread.
+/// Repository loads post one message per fetched page so the list fills in
+/// progressively instead of after the last page lands.
+priv fn run_misc_request(cfg: Config, owner_arg: Option<str>, limit: u64, move req: MiscRequest) -> Vec<Msg> needs { http.Client, std.tasks.Tasks } {
+    let out: Vec<Msg> = []
+    match req {
+        MiscRequest.Repos { gen } => {
+            let page: u64 = 1
+            let collected: u64 = 0
+            loop {
+                let fetched = try {
+                    fetch_repos_page(cfg, owner_arg, page)?
+                } catch {
+                    Failure { message } => {
+                        out.push(Msg.ReposLoaded { gen, repos: [], append: page > 1, done: true, error: message })
+                        return out
+                    },
+                }
+                let n = fetched.len()
+                let page_repos = fetched
+                if limit > 0 {
+                    let room = if collected + n > limit { limit - std.num.min<u64>(collected, limit) } else { n }
+                    if room < n {
+                        page_repos.truncate(room)
+                    }
+                }
+                let done = n < 100 || (limit > 0 && collected + page_repos.len() >= limit)
+                collected += page_repos.len()
+                out.push(Msg.ReposLoaded { gen, repos: page_repos, append: page > 1, done, error: "" })
+                if done { break }
+                page += 1
+                if page > 1000 {
+                    out.push(Msg.ReposLoaded { gen, repos: [], append: true, done: true, error: "" })
+                    break
+                }
+            }
+            out
+        },
+        MiscRequest.Inputs { gen, full_name, workflow_path } => {
+            let (owner, name) = try {
+                parse_repo_slug(full_name)?
+            } catch {
+                Failure { message } => {
+                    out.push(Msg.InputsLoaded { gen, workflow_path: workflow_path.clone(), inputs: [], error: message })
+                    return out
+                },
+            }
+            match try {
+                Result.Ok<Vec<WorkflowInput>, Failure>(fetch_workflow_inputs(cfg, owner, name, workflow_path)?)
+            } catch {
+                e => .Err(e),
+            } {
+                .Ok(inputs) => out.push(Msg.InputsLoaded { gen, workflow_path, inputs, error: "" }),
+                .Err(e) => out.push(Msg.InputsLoaded { gen, workflow_path, inputs: [], error: e.message.clone() }),
+            }
+            out
+        },
+        MiscRequest.Branches { gen, full_name } => {
+            let (owner, name) = try {
+                parse_repo_slug(full_name)?
+            } catch {
+                Failure { message } => {
+                    out.push(Msg.BranchesLoaded { gen, branches: [], error: message })
+                    return out
+                },
+            }
+            match try_fetch_branches(cfg, owner, name) {
+                .Ok(branches) => out.push(Msg.BranchesLoaded { gen, branches, error: "" }),
+                .Err(e) => out.push(Msg.BranchesLoaded { gen, branches: [], error: e.message.clone() }),
+            }
+            out
+        },
+        MiscRequest.Trigger { gen, owner, repo, workflow, git_ref, inputs, dry_run } => {
+            match try {
+                Result.Ok<str, Failure>(trigger_workflow(cfg, owner, repo, workflow, git_ref, move inputs, dry_run)?)
+            } catch {
+                e => .Err(e),
+            } {
+                .Ok(message) => out.push(Msg.TriggerDone { gen, message, error: "" }),
+                .Err(e) => out.push(Msg.TriggerDone { gen, message: "", error: e.message.clone() }),
+            }
+            out
+        },
+        MiscRequest.AccountJobs { gen, repos } => {
+            // Scan every repo in the account concurrently (16 at a time, like
+            // the `running` CLI command), keeping the jobs of the repos that
+            // answer even when others fail; the failures are reported (first
+            // one, plus a count) alongside the jobs that did load.
+            let results = fetch_account_running_jobs(cfg, repos)
+            let jobs: Vec<Job> = []
+            let failed: u64 = 0
+            let first_error = ""
+            for i in 0..repos.len() {
+                let full_name = repos[i].full_name.clone()
+                match results[i].clone() {
+                    .Ok(repo_jobs) => {
+                        for job in move repo_jobs {
+                            jobs.push(move job)
+                        }
+                    },
+                    .Err(e) => {
+                        failed += 1
+                        if first_error.len() == 0 { first_error = "$full_name: ${e.message}" }
+                    },
+                }
+            }
+            let error = if failed == 0 {
+                ""
+            } else if failed == 1 {
+                first_error.clone()
+            } else {
+                "$first_error (+${failed - 1} more repos failed)".clone()
+            }
+            out.push(Msg.JobsLoaded { gen, jobs, error })
+            out
+        },
+        MiscRequest.StepLogs { gen, full_name, job_id, job_name, step_number, step_name } => {
+            let (owner, name) = try {
+                parse_repo_slug(full_name)?
+            } catch {
+                Failure { message } => {
+                    out.push(Msg.StepLogsLoaded { gen, job_id, job_name, step_number, step_name, lines: [], error: message })
+                    return out
+                },
+            }
+            match try_fetch_step_logs(cfg, owner, name, job_id, step_number) {
+                .Ok(text) => out.push(Msg.StepLogsLoaded { gen, job_id, job_name, step_number, step_name, lines: clean_log_lines(text), error: "" }),
+                .Err(e) => out.push(Msg.StepLogsLoaded { gen, job_id, job_name, step_number, step_name, lines: [], error: e.message.clone() }),
+            }
+            out
+        },
+    }
+}
+
+/// Background misc loader: runs requests one at a time off the UI thread and
+/// posts every resulting message back with a wake-up.
+priv fn tui_misc_worker_loop(work: std.sync.Channel<MiscRequest>, results: std.sync.Sink<Msg>, waker: terminal.Waker, cfg: Config, owner_arg: Option<str>, limit: u64) needs { http.Client, terminal.TermWakeSys, std.tasks.Tasks } {
+    loop {
+        let req = try {
+            work.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        let msgs = run_misc_request(cfg, owner_arg, limit, move req)
+        let failed = for msg in move msgs {
+            match results.send(move msg) {
+                .Ok(()) => {
+                    let _ = waker.wake()
+                },
+                .Err(_) => break true,
+            }
+        } else {
+            false
+        }
+        if failed { break }
+    }
+}
+
+/// Posts a `Tick` every 5 seconds (sleeping in short slices so quitting stays
+/// responsive) so an open running-jobs or log window can follow progress:
+/// statuses refresh and a step's log appears once the step completes.
+priv fn tui_timer_loop(results: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys, std.tasks.Tasks } {
+    let ticks: u64 = 0
+    loop {
+        let slept = try {
+            std.tasks.sleep(std.time.millis(500))?
+            true
+        } catch {
+            std.tasks.Cancelled {} => false,
+        }
+        if !slept { break }
+        ticks += 1
+        if ticks < 10 { continue }
+        ticks = 0
+        match results.send(Msg.Tick) {
+            .Ok(()) => {
+                let _ = waker.wake()
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn seed_inputs_text(inputs: Vec<WorkflowInput>) -> str {
+    let out = ""
+    for input in inputs {
+        if input.default_value.len() > 0 {
+            if out.len() > 0 { out.push(",") }
+            out.push("${input.name}=${input.default_value}")
+        }
+    }
+    out
+}
+
+/// Queues the inputs fetch; the form opens (with seeded fields) when the
+/// result lands, so pressing Enter never freezes the UI on network I/O.
+priv fn open_trigger_form(mut s: GhwState, sinks: LoadSinks) {
+    if selected_repo_idx(s) is .None {
+        s.error = "no repository selected"
+        return
+    }
+    if selected_workflow_idx(s) is .None {
+        s.error = "no workflow selected"
+        return
+    }
+    s.error = ""
+    s.filtering = false
+    if request_inputs_load(mut s, sinks, InputsPurpose.OpenForm) {
+        s.status = "loading workflow inputs…"
+    }
+    request_branches_load(mut s, sinks)
+}
+
+priv fn open_inputs_view(mut s: GhwState, sinks: LoadSinks) {
+    s.pane = Pane.Workflows
+    s.error = ""
+    if request_inputs_load(mut s, sinks, InputsPurpose.ViewInputs) {
+        s.status = "loading workflow inputs…"
+    }
+}
+
+priv fn submit_trigger(mut s: GhwState, sinks: LoadSinks) {
+    if s.trigger_pending { return }
+    let repo = match selected_repo(s) {
+        .Some(r) => r,
+        .None => {
+            s.error = "no repository selected"
+            return
+        },
+    }
+    let workflow = match selected_workflow(s) {
+        .Some(w) => w,
+        .None => {
+            s.error = "no workflow selected"
+            return
+        },
+    }
+    let (owner, name) = try {
+        parse_repo_slug(repo.full_name)?
+    } catch {
+        Failure { message } => {
+            s.error = message
+            return
+        },
+    }
+    let ref_text = s.ref_input.text()
+    let git_ref: Option<str> = if ref_text.trim().len() > 0 { .Some(ref_text.clone()) } else { .None }
+    let inputs = try {
+        parse_input_list(s.inputs_input.text())?
+    } catch {
+        Failure { message } => {
+            s.error = message
+            return
+        },
+    }
+    s.trigger_gen += 1
+    s.trigger_pending = true
+    s.error = ""
+    let req = MiscRequest.Trigger {
+        gen: s.trigger_gen,
+        owner,
+        repo: name,
+        workflow: workflow.path.clone(),
+        git_ref,
+        inputs: move inputs,
+        dry_run: s.dry_run,
+    }
+    match sinks.misc.try_send(req) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.trigger_pending = false
+            s.error = "could not queue trigger"
+        },
+    }
+}
+
+/// Invalidates an in-flight trigger: its completion is ignored when it
+/// lands (a request the misc worker has already started may still be sent).
+priv fn cancel_trigger(mut s: GhwState) {
+    s.trigger_gen += 1
+    s.trigger_pending = false
+}
+
+/// Keeps `sel` inside a window of `visible` rows starting near `scroll` (pure).
+pub fn window_start(scroll: u64, sel: u64, len: u64, visible: u64) -> u64 {
+    if len == 0 { return 0 }
+    let span = if visible == 0 { 1 } else { visible }
+    let max_start = if len > span { len - span } else { 0 }
+    let start0 = if scroll > max_start { max_start } else { scroll }
+    if sel < start0 {
+        sel
+    } else if sel >= start0 + span {
+        sel - span + 1
+    } else {
+        start0
+    }
+}
+
+priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) -> Vec<tui.kit.KeyHint> {
+    if filtering {
+        return [
+            tui.kit.KeyHint { key: "type", label: "filter" },
+            tui.kit.KeyHint { key: "Enter", label: "accept" },
+            tui.kit.KeyHint { key: "Esc", label: "clear" },
+        ]
+    }
+    match mode {
+        UiMode.TriggerForm => [
+            tui.kit.KeyHint { key: "Tab", label: "field" },
+            tui.kit.KeyHint { key: "Enter", label: "send" },
+            tui.kit.KeyHint { key: "Ctrl-T", label: "dry-run" },
+            tui.kit.KeyHint { key: "Esc", label: "cancel" },
+        ],
+        UiMode.InputsView => [
+            tui.kit.KeyHint { key: "j/k", label: "scroll" },
+            tui.kit.KeyHint { key: "Esc", label: "close" },
+        ],
+        UiMode.RunsView => match level {
+            RunLevel.Jobs => [
+                tui.kit.KeyHint { key: "j/k", label: "move" },
+                tui.kit.KeyHint { key: "Enter", label: "steps" },
+                tui.kit.KeyHint { key: "r", label: "refresh" },
+                tui.kit.KeyHint { key: "Esc", label: "close" },
+            ],
+            RunLevel.Steps => [
+                tui.kit.KeyHint { key: "j/k", label: "move" },
+                tui.kit.KeyHint { key: "Enter", label: "step logs" },
+                tui.kit.KeyHint { key: "r", label: "refresh" },
+                tui.kit.KeyHint { key: "Esc", label: "jobs" },
+            ],
+        },
+        UiMode.LogsView => [
+            tui.kit.KeyHint { key: "j/k", label: "scroll" },
+            tui.kit.KeyHint { key: "r", label: "refresh logs" },
+            tui.kit.KeyHint { key: "Esc", label: "back" },
+        ],
+        UiMode.Normal => match pane {
+            Pane.Repos => [
+                tui.kit.KeyHint { key: "j/k", label: "move" },
+                tui.kit.KeyHint { key: "/", label: "filter" },
+                tui.kit.KeyHint { key: "PgUp/PgDn", label: "page" },
+                tui.kit.KeyHint { key: "Tab", label: "workflows" },
+                tui.kit.KeyHint { key: "J", label: "running jobs" },
+                tui.kit.KeyHint { key: "r", label: "refresh" },
+                tui.kit.KeyHint { key: "q", label: "quit" },
+            ],
+            Pane.Workflows => [
+                tui.kit.KeyHint { key: "j/k", label: "move" },
+                tui.kit.KeyHint { key: "/", label: "filter" },
+                tui.kit.KeyHint { key: "Enter", label: "trigger" },
+                tui.kit.KeyHint { key: "i", label: "inputs" },
+                tui.kit.KeyHint { key: "J", label: "running jobs" },
+                tui.kit.KeyHint { key: "Tab", label: "repos" },
+            ],
+        },
+    }
+}
+
+priv fn details_line(s: GhwState) -> str {
+    match selected_repo(s) {
+        .Some(repo) => {
+            let line = "repo: ${repo.full_name}"
+            match selected_workflow(s) {
+                .Some(w) => line.push("   workflow: ${w.path} (id ${w.id}, ${w.state})"),
+                .None => (),
+            }
+            match repo.description {
+                .Some(d) => {
+                    if d.len() > 0 { line.push(" — $d") }
+                    line
+                },
+                .None => line,
+            }
+        },
+        .None => if s.repos_loading { "loading repositories…" } else { "no repositories loaded (press r)" },
+    }
+}
+
+priv fn emit_repo_rows(s: GhwState, indices: Vec<u64>, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.repos.len() == 0 {
+        if s.repos_loading {
+            v.text("loading repositories…", foreground: th.quiet.foreground, width: .Fill)
+        } else {
+            v.text("(no repositories)", foreground: th.quiet.foreground, width: .Fill)
+        }
+        return
+    }
+    if indices.len() == 0 {
+        v.text("(no matches)", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    let start = s.repo_scroll
+    let end = start + s.visible
+    if end > indices.len() { end = indices.len() }
+    for pos in start..end {
+        let repo = s.repos[indices[pos]]
+        let marker = if pos == s.repo_sel { ">" } else { " " }
+        let vis = if repo.is_private { "private" } else { "public" }
+        let branch = if repo.default_branch.len() > 0 { repo.default_branch.clone() } else { "-" }
+        let line = "$marker ${repo.full_name} [$vis] @$branch"
+        if pos == s.repo_sel {
+            v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
+        } else if s.pane is .Repos {
+            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+        } else {
+            v.text_untrusted(line, foreground: th.quiet.foreground, width: .Fill)
+        }
+    }
+}
+
+priv fn emit_workflow_rows(s: GhwState, indices: Vec<u64>, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.loading && s.workflows.len() == 0 {
+        v.text("loading workflows…", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    if s.workflows.len() == 0 {
+        v.text("(no workflows)", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    if indices.len() == 0 {
+        v.text("(no matches)", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    let start = s.wf_scroll
+    let end = start + s.visible
+    if end > indices.len() { end = indices.len() }
+    for pos in start..end {
+        let workflow = s.workflows[indices[pos]]
+        let marker = if pos == s.wf_sel { ">" } else { " " }
+        let line = "$marker ${workflow.name}  ${workflow.path} [${workflow.state}]"
+        if pos == s.wf_sel {
+            v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
+        } else if s.pane is .Workflows {
+            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+        } else {
+            v.text_untrusted(line, foreground: th.quiet.foreground, width: .Fill)
+        }
+    }
+}
+
+priv fn emit_input_rows(s: GhwState, mut v: tui.View<Msg>) {
+    if s.inputs.len() == 0 {
+        v.text("(no workflow_dispatch inputs)", width: .Fill)
+        return
+    }
+    let start = s.inputs_scroll
+    let end = start + 6
+    if end > s.inputs.len() { end = s.inputs.len() }
+    let rows_used: u64 = 0
+    for i in start..end {
+        if rows_used >= 8 { break }
+        let input = s.inputs[i]
+        let req_text = if input.required { "required" } else { "optional" }
+        let def_text = if input.default_value.len() > 0 { " default=${input.default_value}" } else { "" }
+        let desc_text = if input.description.len() > 0 { " — ${input.description}" } else { "" }
+        let line = "${input.name} (${input.input_type}, $req_text$def_text)$desc_text"
+        v.text_untrusted(line, width: .Fill)
+        rows_used += 1
+        if input.options.len() > 0 && rows_used < 8 {
+            let opts = std.text.join(input.options, ", ")
+            v.text_untrusted("    options: $opts", width: .Fill)
+            rows_used += 1
+        }
+    }
+}
+
+/// Three-row window of the branch picker (always exactly 3 rows so the
+/// fields below it keep stable screen positions while branches load).
+priv fn emit_branch_rows(s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.branches_loading && s.branches.len() == 0 {
+        v.text("loading branches…", foreground: th.quiet.foreground, width: .Fill)
+        v.text("", width: .Fill)
+        v.text("", width: .Fill)
+        return
+    }
+    if s.branches.len() == 0 {
+        v.text("(no branches)", foreground: th.quiet.foreground, width: .Fill)
+        v.text("", width: .Fill)
+        v.text("", width: .Fill)
+        return
+    }
+    for i in 0..3u64 {
+        let idx = s.branch_scroll + i
+        if idx < s.branches.len() {
+            let branch = s.branches[idx]
+            let marker = if idx == s.branch_sel { ">" } else { " " }
+            let prot = if branch.protected { " [protected]" } else { "" }
+            let line = "$marker ${branch.name}$prot"
+            if idx == s.branch_sel {
+                v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
+            } else {
+                v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+            }
+        } else {
+            v.text("", width: .Fill)
+        }
+    }
+}
+
+priv fn status_suffix(status: str, conclusion: str) -> str {
+    if conclusion.len() > 0 { "[$status/$conclusion]".clone() } else { "[$status]".clone() }
+}
+
+priv fn emit_job_rows(s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.jobs_loading && s.jobs.len() == 0 {
+        v.text("loading running jobs across the account…", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    if s.jobs.len() == 0 {
+        v.text("(no queued or in-progress jobs in any repo)", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    let start = window_start(s.job_scroll, s.job_sel, s.jobs.len(), 10)
+    let end = if start + 10 > s.jobs.len() { s.jobs.len() } else { start + 10 }
+    for pos in start..end {
+        let job = s.jobs[pos]
+        let marker = if pos == s.job_sel { ">" } else { " " }
+        let state = status_suffix(job.status, job.conclusion)
+        let repo = if job.repo_full_name.len() > 0 { "${job.repo_full_name} " } else { "" }
+        let line = "$marker $repo${job.id} ${job.name} $state (run ${job.run_id}, ${job.steps.len()} steps)"
+        if pos == s.job_sel {
+            v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
+        } else {
+            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+        }
+    }
+}
+
+priv fn emit_step_rows(s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let ji = match selected_job_idx(s) {
+        .Some(i) => i,
+        .None => {
+            v.text("(no job selected)", foreground: th.quiet.foreground, width: .Fill)
+            return
+        },
+    }
+    let steps = s.jobs[ji].steps.clone()
+    if steps.len() == 0 {
+        v.text("(job has no steps yet)", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    let start = window_start(s.step_scroll, s.step_sel, steps.len(), 10)
+    let end = if start + 10 > steps.len() { steps.len() } else { start + 10 }
+    for pos in start..end {
+        let step = steps[pos].clone()
+        let marker = if pos == s.step_sel { ">" } else { " " }
+        let state = status_suffix(step.status, step.conclusion)
+        let log_hint = if step.status == "completed" { " · Enter: logs" } else { " · logs after completion" }
+        let line = "$marker ${step.number} ${step.name} $state$log_hint"
+        if pos == s.step_sel {
+            v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
+        } else {
+            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+        }
+    }
+}
+
+/// Largest useful log scroll offset: the first row of the last full window
+/// (12 rows are drawn). The scroll offset is the window start itself, so
+/// every Up/Down press moves the view immediately — letting it run to the
+/// last line while the window clamps at `len - 12` would leave a dead zone
+/// of presses that change nothing on screen.
+priv fn log_max_scroll(s: GhwState) -> u64 {
+    if s.log_lines.len() > 12 { s.log_lines.len() - 12 } else { 0 }
+}
+
+priv fn emit_log_rows(s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    if s.log_lines.len() == 0 {
+        v.text("(no log output)", foreground: th.quiet.foreground, width: .Fill)
+        return
+    }
+    let max_scroll = log_max_scroll(s)
+    let start = if s.log_scroll > max_scroll { max_scroll } else { s.log_scroll }
+    let end = if start + 12 > s.log_lines.len() { s.log_lines.len() } else { start + 12 }
+    for pos in start..end {
+        v.text_untrusted(s.log_lines[pos].clone(), foreground: th.text.foreground, width: .Fill)
+    }
+}
+
+priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let (title, footer) = match s.run_level {
+        RunLevel.Jobs => {
+            let suffix = if s.jobs_loading { " — loading…" } else { "" }
+            ("Running jobs — entire account (${s.repos.len()} repos)$suffix".clone(), "j/k move · Enter steps · r refresh · Esc close")
+        },
+        RunLevel.Steps => {
+            let job_title = match selected_job_idx(s) {
+                .Some(i) => {
+                    let repo = s.jobs[i].repo_full_name.clone()
+                    let job_name = s.jobs[i].name.clone()
+                    if repo.len() > 0 { "$repo · $job_name" } else { job_name.clone() }
+                },
+                .None => "",
+            }
+            ("Steps — $job_title".clone(), "j/k move · Enter step logs · r refresh · Esc jobs")
+        },
+    }
+    tui.kit.modal(mut v, "runs", title, width: .fixed(64), height: .fixed(18), border: .Rounded) { v =>
+        match s.run_level {
+            RunLevel.Jobs => emit_job_rows(s, mut v),
+            RunLevel.Steps => emit_step_rows(s, mut v),
+        }
+        if s.error.len() > 0 && s.mode is UiMode.RunsView {
+            v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
+        }
+        v.text(footer, foreground: th.faint.foreground)
+    }
+}
+
+priv fn draw_logs_view(s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let title = if s.log_title.len() > 0 { "Logs — ${s.log_title}" } else { "Logs" }
+    tui.kit.modal(mut v, "logs", title, width: .fixed(72), height: .fixed(18), border: .Rounded) { v =>
+        emit_log_rows(s, mut v)
+        if s.error.len() > 0 {
+            v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
+        }
+        v.text("j/k scroll · PgUp/PgDn page · r refresh · Esc back", foreground: th.faint.foreground)
+    }
+}
+
+priv fn draw_trigger_form(mut s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let repo_name = match selected_repo(s) {
+        .Some(r) => r.full_name.clone(),
+        .None => "",
+    }
+    let workflow_text = match selected_workflow(s) {
+        .Some(w) => "${w.path} (id ${w.id})".clone(),
+        .None => "",
+    }
+    let available = if s.inputs.len() == 0 {
+        "no workflow_dispatch inputs defined"
+    } else {
+        let names: Vec<str> = [input.name.clone() for input in s.inputs]
+        "inputs: ${std.text.join(names, ", ")}".clone()
+    }
+    tui.kit.modal(mut v, "trigger", "Trigger workflow", width: .fixed(56), height: .fixed(if s.rows >= 27 { 27 } else { 24 }), border: .Rounded) { v =>
+        // Mirror the runtime's actual text-input focus (Tab moves it) so the
+        // app's Tab handling can stay in phase with it; see on_event_form.
+        if v.is_focused(v.child_id("inputs")) {
+            s.focused_input = FormField.Inputs
+        } else if v.is_focused(v.child_id("ref")) {
+            s.focused_input = FormField.Ref
+        }
+        v.text_untrusted("repo: $repo_name", width: .Fill)
+        v.text_untrusted("workflow: $workflow_text", width: .Fill)
+        v.text_untrusted(available, foreground: th.quiet.foreground, width: .Fill)
+        if s.rows >= 27 { v.text("", width: .Fill) }
+        v.text("ref (branch/tag; empty = default branch):", foreground: th.quiet.foreground)
+        tui.text_input_themed(mut v, "ref", mut s.ref_input, "main", width: .Fill, height: .fixed(3), border: .Single)
+        if s.rows >= 27 { v.text("", width: .Fill) }
+        v.text("available branches (Down to pick):", foreground: th.quiet.foreground)
+        emit_branch_rows(s, mut v)
+        if s.rows >= 27 { v.text("", width: .Fill) }
+        v.text("inputs as KEY=VALUE, comma-separated:", foreground: th.quiet.foreground)
+        tui.text_input_themed(mut v, "inputs", mut s.inputs_input, "env=prod", width: .Fill, height: .fixed(3), border: .Single)
+        if s.rows >= 27 { v.text("", width: .Fill) }
+        if s.dry_run {
+            v.text("dry-run: ON — Enter only prints the request", foreground: th.warn.foreground)
+        } else {
+            v.text("dry-run: off — Enter sends the trigger", foreground: th.quiet.foreground)
+        }
+        if s.trigger_pending {
+            v.text("sending trigger…", foreground: th.accent.foreground)
+        }
+        if s.error.len() > 0 {
+            v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
+        }
+        v.text("Tab field · Enter send · Ctrl-T dry-run · Esc cancel", foreground: th.faint.foreground)
+    }
+}
+
+priv fn draw_inputs_view(s: GhwState, mut v: tui.View<Msg>) {
+    let title = if s.inputs_title.len() > 0 { "Inputs — ${s.inputs_title}" } else { "Inputs" }
+    tui.kit.modal(mut v, "inputs", title, width: .fixed(56), height: .fixed(12), border: .Rounded) { v =>
+        emit_input_rows(s, mut v)
+        v.text("j/k scroll · Esc close", foreground: v.theme().faint.foreground)
+    }
+}
+
+priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    s.cols = v.width().to_u64()
+    let h = v.height().to_u64()
+    s.rows = h
+    // Rows that fit inside a panel: the root column spends 10 rows outside
+    // the panels (vertical padding 2, header, details and status lines,
+    // one-row hints, and the 4 gaps between its 5 children), and each panel
+    // spends 4 rows inside (top/bottom border plus title and divider). The
+    // bordered filter input takes three further rows while filtering.
+    let avail0 = if h > 14 { h - 14 } else { 1 }
+    let avail = if s.filtering && avail0 > 3 { avail0 - 3 } else { avail0 }
+    s.visible = avail
+    let repo_indices = repo_visible_indices(s)
+    let wf_indices = wf_visible_indices(s)
+    s.repo_scroll = window_start(s.repo_scroll, s.repo_sel, repo_indices.len(), avail)
+    s.wf_scroll = window_start(s.wf_scroll, s.wf_sel, wf_indices.len(), avail)
+    let auth = if s.cfg.token.len() > 0 { "auth: token" } else { "auth: none (public)" }
+    let running_note = if s.jobs.len() > 0 { " · ${s.jobs.len()} running jobs" } else { "" }
+    let header = "ghw — GitHub Actions · $auth · ${s.repos.len()} repos$running_note"
+    let details = details_line(s)
+    let (status_line, is_error) = if s.error.len() > 0 {
+        ("error: ${s.error}".clone(), true)
+    } else if s.status.len() > 0 {
+        (s.status.clone(), false)
+    } else {
+        ("ready", false)
+    }
+    let hints = hints_for(s.mode, s.pane, s.filtering, s.run_level)
+    let repo_filter_text = s.repo_filter.text()
+    let wf_filter_text = s.wf_filter.text()
+    let repos_title = if repo_filter_text.len() > 0 {
+        "Repositories (${repo_indices.len()}/${s.repos.len()}): $repo_filter_text"
+    } else if s.pane is .Repos {
+        "Repositories (active)"
+    } else {
+        "Repositories"
+    }
+    let workflows_title = if wf_filter_text.len() > 0 {
+        "Workflows (${wf_indices.len()}/${s.workflows.len()}): $wf_filter_text"
+    } else if s.pane is .Workflows {
+        "Workflows (active)"
+    } else {
+        "Workflows"
+    }
+    v.col_keyed("root", width: .Fill, height: .Fill, padding: .all(1), gap: 1) { v =>
+        v.text(header, foreground: th.accent.foreground, bold: true, width: .Fill)
+        v.row(width: .Fill, height: .Fill, gap: 2) { v =>
+            tui.kit.panel(mut v, "repos", repos_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
+                if s.filtering && s.pane is .Repos {
+                    tui.text_input_themed(mut v, "repo-filter", mut s.repo_filter, "filter repos…", width: .Fill, height: .fixed(3), border: .Single)
+                }
+                emit_repo_rows(s, repo_indices, mut v)
+            }
+            tui.kit.panel(mut v, "workflows", workflows_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
+                if s.filtering && s.pane is .Workflows {
+                    tui.text_input_themed(mut v, "wf-filter", mut s.wf_filter, "filter workflows…", width: .Fill, height: .fixed(3), border: .Single)
+                }
+                emit_workflow_rows(s, wf_indices, mut v)
+            }
+        }
+        v.text_untrusted(details, foreground: th.quiet.foreground, width: .Fill)
+        if is_error {
+            v.text_untrusted(status_line, foreground: th.danger.foreground, width: .Fill)
+        } else {
+            v.text_untrusted(status_line, foreground: th.quiet.foreground, width: .Fill)
+        }
+        tui.kit.key_hints(mut v, "hints", hints)
+        match s.mode {
+            UiMode.TriggerForm => draw_trigger_form(mut s, mut v),
+            UiMode.InputsView => draw_inputs_view(s, mut v),
+            UiMode.RunsView => draw_runs_view(s, mut v),
+            UiMode.LogsView => draw_logs_view(s, mut v),
+            UiMode.Normal => (),
+        }
+    }
+}
+
+priv fn key_parts(ev: terminal.Event) -> Option<(u32, u8, u8)> {
+    match ev {
+        .Key { code, mods, kind, .. } => .Some((code, mods, kind)),
+        _ => .None,
+    }
+}
+
+priv fn presses(c: u32, ev: terminal.Event) -> bool {
+    tui.matches_chord(tui.chord(c, 0), ev)
+}
+
+priv fn update_msg(mut s: GhwState, move msg: Msg, sinks: LoadSinks) -> tui.Action {
+    match msg {
+        .WorkflowsLoaded { full_name, gen, workflows, error } => {
+            if error.len() == 0 {
+                let replaced = false
+                for i in 0..s.cache.len() {
+                    if s.cache[i].full_name == full_name {
+                        s.cache[i] = CachedWorkflows { full_name: full_name.clone(), workflows: workflows.clone() }
+                        replaced = true
+                    }
+                }
+                if !replaced {
+                    s.cache.push(CachedWorkflows { full_name: full_name.clone(), workflows: workflows.clone() })
+                }
+            }
+            let selected_name = selected_repo_name(s) ?? ""
+            if gen == s.load_gen && full_name == selected_name {
+                if error.len() == 0 {
+                    s.workflows = workflows.clone()
+                    s.wf_sel = 0
+                    s.wf_scroll = 0
+                    s.error = ""
+                    s.loading = false
+                    s.loaded_for = full_name.clone()
+                    refresh_wf_cache(mut s)
+                } else {
+                    // A repo whose workflows cannot be listed (deleted,
+                    // renamed, no access) is a scan-time note, not a banner:
+                    // the pane already shows "(no workflows)".
+                    s.status = "workflows unavailable: $error"
+                    s.loading = false
+                }
+                if s.load_pending_for == full_name {
+                    s.load_pending_for = ""
+                }
+            }
+            tui.Action.Redraw
+        },
+        .ReposLoaded { gen, repos, append, done, error } => {
+            if gen != s.repos_gen {
+                return tui.Action.Redraw
+            }
+            if error.len() > 0 {
+                // Mid-scan failures keep the usable list on screen as a
+                // quiet status note; only a scan with nothing to show
+                // (first page failed, no repos loaded) is an error.
+                if append || s.repos.len() > 0 {
+                    s.status = if append { "refresh incomplete: $error" } else { "refresh failed: $error" }
+                } else {
+                    s.error = error.clone()
+                }
+                s.repos_loading = false
+                return tui.Action.Redraw
+            }
+            if append {
+                for repo in move repos {
+                    s.repos.push(move repo)
+                }
+                refresh_repo_cache(mut s)
+                let len = repo_visible_indices(s).len()
+                if len > 0 && s.repo_sel >= len {
+                    s.repo_sel = len - 1
+                }
+            } else {
+                let preserve = selected_repo_name(s)
+                s.repos = repos.clone()
+                s.cache = []
+                s.jobs = []
+                s.job_sel = 0
+                s.job_scroll = 0
+                s.step_sel = 0
+                s.step_scroll = 0
+                s.loaded_for = ""
+                s.load_pending_for = ""
+                s.loading = false
+                clamp_repo_sel(mut s, sinks, preserve)
+            }
+            if done {
+                s.repos_loading = false
+                s.error = ""
+                s.status = "${s.repos.len()} repos loaded"
+            }
+            tui.Action.Redraw
+        },
+        .InputsLoaded { gen, workflow_path, inputs, error } => {
+            if gen != s.inputs_gen {
+                return tui.Action.Redraw
+            }
+            s.inputs_loading = false
+            let purpose = s.inputs_purpose
+            s.inputs_purpose = InputsPurpose.None
+            if error.len() > 0 {
+                s.error = error.clone()
+                if purpose is InputsPurpose.OpenForm {
+                    s.inputs = []
+                    s.inputs_title = workflow_path.clone()
+                    s.inputs_scroll = 0
+                    if s.mode is UiMode.Normal { s.mode = UiMode.TriggerForm }
+                    s.field = FormField.Ref
+                    s.dry_run = false
+                    let branch = match selected_repo_idx(s) {
+                        .Some(i) => s.repos[i].default_branch.clone(),
+                        .None => "",
+                    }
+                    s.ref_input.set_text(branch)
+                    sync_branch_sel_to_ref(mut s)
+                    s.inputs_input.set_text("")
+                }
+                return tui.Action.Redraw
+            }
+            s.inputs = inputs.clone()
+            s.inputs_title = workflow_path.clone()
+            s.inputs_scroll = 0
+            s.error = ""
+            match purpose {
+                InputsPurpose.OpenForm => {
+                    if s.mode is UiMode.Normal { s.mode = UiMode.TriggerForm }
+                    s.field = FormField.Ref
+                    s.dry_run = false
+                    let branch = match selected_repo_idx(s) {
+                        .Some(i) => s.repos[i].default_branch.clone(),
+                        .None => "",
+                    }
+                    s.ref_input.set_text(branch)
+                    sync_branch_sel_to_ref(mut s)
+                    s.inputs_input.set_text(seed_inputs_text(s.inputs.clone()))
+                    s.status = ""
+                },
+                InputsPurpose.ViewInputs => {
+                    if s.mode is UiMode.Normal { s.mode = UiMode.InputsView }
+                    s.status = ""
+                },
+                InputsPurpose.None => (),
+            }
+            tui.Action.Redraw
+        },
+        .BranchesLoaded { gen, branches, error } => {
+            if gen != s.branches_gen {
+                return tui.Action.Redraw
+            }
+            s.branches_loading = false
+            if error.len() > 0 {
+                s.error = error.clone()
+                return tui.Action.Redraw
+            }
+            s.branches = branches.clone()
+            sync_branch_sel_to_ref(mut s)
+            tui.Action.Redraw
+        },
+        .TriggerDone { gen, message, error } => {
+            if gen != s.trigger_gen {
+                return tui.Action.Redraw
+            }
+            s.trigger_pending = false
+            if error.len() > 0 {
+                s.error = error.clone()
+            } else {
+                s.mode = UiMode.Normal
+                s.error = ""
+                s.status = message.clone()
+                // Warm the running-jobs cache so the new run is one keypress away.
+                request_account_jobs_load(mut s, sinks)
+            }
+            tui.Action.Redraw
+        },
+        .JobsLoaded { gen, jobs, error } => {
+            if gen != s.jobs_gen {
+                return tui.Action.Redraw
+            }
+            s.jobs_loading = false
+            // Account-wide results always apply (jobs carry their own repo);
+            // a partial failure still shows the jobs that loaded.
+            let preserve_job: Option<u64> = match selected_job_idx(s) {
+                .Some(i) => .Some(s.jobs[i].id),
+                .None => .None,
+            }
+            let preserve_step: Option<u64> = match selected_step(s) {
+                .Some(st) => .Some(st.number),
+                .None => .None,
+            }
+            s.jobs = jobs.clone()
+            s.job_sel = 0
+            match preserve_job {
+                .Some(id) => {
+                    for i in 0..s.jobs.len() {
+                        if s.jobs[i].id == id {
+                            s.job_sel = i
+                        }
+                    }
+                },
+                .None => (),
+            }
+            s.step_sel = 0
+            if s.job_sel < s.jobs.len() {
+                let steps = s.jobs[s.job_sel].steps.clone()
+                match preserve_step {
+                    .Some(n) => {
+                        for i in 0..steps.len() {
+                            if steps[i].number == n {
+                                s.step_sel = i
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            s.job_scroll = window_start(s.job_scroll, s.job_sel, s.jobs.len(), 10)
+            s.step_scroll = window_start(s.step_scroll, s.step_sel, match selected_job_idx(s) {
+                .Some(i) => s.jobs[i].steps.len(),
+                .None => 0,
+            }, 10)
+            if error.len() > 0 && s.jobs.len() == 0 {
+                // The scan produced nothing at all: that is an error.
+                s.error = error.clone()
+            } else if error.len() > 0 {
+                // Partial failure (some repos answered): a quiet status
+                // note, never the red banner — and not over a fresher
+                // status such as a just-completed trigger.
+                if s.status.len() == 0 { s.status = error.clone() }
+                if s.mode is UiMode.RunsView { s.error = "" }
+            } else if s.mode is UiMode.RunsView {
+                s.error = ""
+            }
+            tui.Action.Redraw
+        },
+        .StepLogsLoaded { gen, job_id, job_name, step_number, step_name, lines, error } => {
+            if gen != s.logs_gen {
+                return tui.Action.Redraw
+            }
+            s.logs_loading = false
+            if job_id != s.log_job_id || step_number != s.log_step_number {
+                return tui.Action.Redraw
+            }
+            s.log_title = "step $step_number $step_name — $job_name"
+            if error.len() > 0 {
+                s.logs_available = false
+                s.log_lines = if error.contains("not available for step") {
+                    [
+                        "Logs are not available for this step yet.",
+                        error.clone(),
+                    ]
+                } else {
+                    [
+                        "Step log could not be loaded.",
+                        error.clone(),
+                    ]
+                }
+                s.log_scroll = 0
+            } else {
+                s.logs_available = true
+                s.log_lines = lines.clone()
+                let max_scroll = log_max_scroll(s)
+                if s.log_scroll > max_scroll {
+                    s.log_scroll = max_scroll
+                }
+                s.error = ""
+            }
+            tui.Action.Redraw
+        },
+        .Tick => {
+            match s.mode {
+                UiMode.RunsView => {
+                    if s.jobs_loading {
+                        return tui.Action.None
+                    }
+                    request_account_jobs_load(mut s, sinks)
+                    if s.jobs_loading {
+                        tui.Action.Redraw
+                    } else {
+                        tui.Action.None
+                    }
+                },
+                UiMode.LogsView => {
+                    if s.logs_loading || s.logs_available {
+                        return tui.Action.None
+                    }
+                    if s.log_lines.get_cloned(0) != .Some("Logs are not available for this step yet.") {
+                        return tui.Action.None
+                    }
+                    // Attempt the fetch itself: the endpoint 404s until the step
+                    // completes and serves the log from then on, no local state needed.
+                    request_step_logs(mut s, sinks, s.log_job_id, s.log_job_name.clone(), s.log_step_number, s.log_step_name.clone(), true)
+                    tui.Action.Redraw
+                },
+                _ => tui.Action.None,
+            }
+        },
+    }
+}
+
+
+priv fn clamp_wf_sel_preserve(mut s: GhwState, preserve: Option<str>) {
+    refresh_wf_cache(mut s)
+    let indices = wf_visible_indices(s)
+    if indices.len() == 0 {
+        s.wf_sel = 0
+        return
+    }
+    let found: Option<u64> = .None
+    match preserve {
+        .Some(path) => {
+            for pos in 0..indices.len() {
+                if s.workflows[indices[pos]].path == path {
+                    found = .Some(pos)
+                }
+            }
+        },
+        .None => (),
+    }
+    s.wf_sel = match found {
+        .Some(pos) => pos,
+        .None => if s.wf_sel >= indices.len() { indices.len() - 1 } else { s.wf_sel },
+    }
+}
+
+priv fn clear_pane_filter(mut s: GhwState, sinks: LoadSinks) {
+    match s.pane {
+        Pane.Repos => {
+            let preserve: Option<str> = match selected_repo(s) {
+                .Some(r) => Option.Some(r.full_name.clone()),
+                .None => Option.None,
+            }
+            s.repo_filter.set_text("")
+            s.filtering = false
+            clamp_repo_sel(mut s, sinks, preserve)
+        },
+        Pane.Workflows => {
+            let preserve: Option<str> = match selected_workflow(s) {
+                .Some(w) => Option.Some(w.path.clone()),
+                .None => Option.None,
+            }
+            s.wf_filter.set_text("")
+            s.filtering = false
+            clamp_wf_sel_preserve(mut s, preserve)
+        },
+    }
+}
+
+priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
+    match ev {
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+                let delta: i64 = if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { -3 }
+                match pane_at_col(s, col.to_u64()) {
+                    Pane.Repos => step_repo(mut s, delta, sinks),
+                    Pane.Workflows => step_workflow(mut s, delta),
+                }
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_PRESS && button == 0 {
+                return on_click_normal(mut s, col.to_u64(), row.to_u64(), sinks)
+            }
+            return tui.Action.None
+        },
+        _ => (),
+    }
+    let (code, mods, kind) = match key_parts(ev) {
+        .Some(parts) => parts,
+        .None => return tui.Action.None,
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    if s.filtering {
+        if code == terminal.KEY_ESCAPE {
+            clear_pane_filter(mut s, sinks)
+            return tui.Action.Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            s.filtering = false
+            return tui.Action.Redraw
+        }
+        let preserve_repo: Option<str> = match selected_repo(s) {
+            .Some(r) => Option.Some(r.full_name.clone()),
+            .None => Option.None,
+        }
+        let preserve_wf: Option<str> = match selected_workflow(s) {
+            .Some(w) => Option.Some(w.path.clone()),
+            .None => Option.None,
+        }
+        let key = tui.KeyEvent { code, mods, kind }
+        let action = match s.pane {
+            Pane.Repos => s.repo_filter.handle_key(key),
+            Pane.Workflows => s.wf_filter.handle_key(key),
+        }
+        match action {
+            tui.InputAction.Changed => {
+                match s.pane {
+                    Pane.Repos => clamp_repo_sel(mut s, sinks, preserve_repo),
+                    Pane.Workflows => clamp_wf_sel_preserve(mut s, preserve_wf),
+                }
+                tui.Action.Redraw
+            },
+            tui.InputAction.Submit => {
+                s.filtering = false
+                tui.Action.Redraw
+            },
+            tui.InputAction.Cancel => {
+                clear_pane_filter(mut s, sinks)
+                tui.Action.Redraw
+            },
+            tui.InputAction.None => tui.Action.None,
+        }
+    } else if presses('q', ev) {
+        tui.Action.Quit
+    } else if code == terminal.KEY_ESCAPE {
+        let active_filter = match s.pane {
+            Pane.Repos => s.repo_filter.text(),
+            Pane.Workflows => s.wf_filter.text(),
+        }
+        if active_filter.len() > 0 {
+            clear_pane_filter(mut s, sinks)
+            tui.Action.Redraw
+        } else {
+            tui.Action.None
+        }
+    } else if presses('/', ev) {
+        s.filtering = true
+        tui.Action.Redraw
+    } else if code == terminal.KEY_DOWN || presses('j', ev) {
+        match s.pane {
+            Pane.Repos => step_repo(mut s, 1, sinks),
+            Pane.Workflows => step_workflow(mut s, 1),
+        }
+        tui.Action.Redraw
+    } else if code == terminal.KEY_UP || presses('k', ev) {
+        match s.pane {
+            Pane.Repos => step_repo(mut s, -1, sinks),
+            Pane.Workflows => step_workflow(mut s, -1),
+        }
+        tui.Action.Redraw
+    } else if code == terminal.KEY_PAGE_DOWN {
+        let delta = s.visible.to_i64()
+        match s.pane {
+            Pane.Repos => step_repo(mut s, delta, sinks),
+            Pane.Workflows => step_workflow(mut s, delta),
+        }
+        tui.Action.Redraw
+    } else if code == terminal.KEY_PAGE_UP {
+        let delta = 0 - s.visible.to_i64()
+        match s.pane {
+            Pane.Repos => step_repo(mut s, delta, sinks),
+            Pane.Workflows => step_workflow(mut s, delta),
+        }
+        tui.Action.Redraw
+    } else if code == terminal.KEY_HOME || presses('g', ev) {
+        match s.pane {
+            Pane.Repos => step_repo(mut s, -1000000, sinks),
+            Pane.Workflows => step_workflow(mut s, -1000000),
+        }
+        tui.Action.Redraw
+    } else if code == terminal.KEY_END || presses('G', ev) {
+        match s.pane {
+            Pane.Repos => step_repo(mut s, 1000000, sinks),
+            Pane.Workflows => step_workflow(mut s, 1000000),
+        }
+        tui.Action.Redraw
+    } else if code == terminal.KEY_TAB {
+        s.pane = match s.pane {
+            Pane.Repos => Pane.Workflows,
+            Pane.Workflows => Pane.Repos,
+        }
+        tui.Action.Redraw
+    } else if code == terminal.KEY_RIGHT || presses('l', ev) {
+        if s.pane is .Repos {
+            s.pane = Pane.Workflows
+            tui.Action.Redraw
+        } else {
+            tui.Action.None
+        }
+    } else if code == terminal.KEY_LEFT || presses('h', ev) {
+        if s.pane is .Workflows {
+            s.pane = Pane.Repos
+            tui.Action.Redraw
+        } else {
+            tui.Action.None
+        }
+    } else if presses('J', ev) {
+        // The running-jobs window spans the whole account (every loaded
+        // repo), so it does not need a selected repository.
+        if s.repos.len() == 0 {
+            s.error = if s.repos_loading { "loading repositories…" } else { "no repositories loaded" }
+            tui.Action.Redraw
+        } else {
+            s.mode = UiMode.RunsView
+            s.run_level = RunLevel.Jobs
+            s.error = ""
+            request_account_jobs_load(mut s, sinks)
+            tui.Action.Redraw
+        }
+    } else if presses('r', ev) {
+        refresh_repos(mut s, sinks)
+        tui.Action.Redraw
+    } else if presses('i', ev) {
+        open_inputs_view(mut s, sinks)
+        tui.Action.Redraw
+    } else if code == terminal.KEY_ENTER {
+        match s.pane {
+            Pane.Repos => {
+                s.pane = Pane.Workflows
+                tui.Action.Redraw
+            },
+            Pane.Workflows => {
+                open_trigger_form(mut s, sinks)
+                tui.Action.Redraw
+            },
+        }
+    } else {
+        tui.Action.None
+    }
+}
+
+priv fn on_event_form(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
+    // A click on a field moves the runtime's focus to that field; keep the
+    // app's active field in sync or typing lands in the other field.
+    match ev {
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_PRESS && button == 0 {
+                match branch_row_at(s, col.to_u64(), row.to_u64()) {
+                    .Some(idx) => {
+                        s.field = FormField.Branches
+                        select_branch(mut s, idx)
+                        return tui.Action.Redraw
+                    },
+                    .None => (),
+                }
+                match form_field_at_row(s, col.to_u64(), row.to_u64()) {
+                    .Some(field) => {
+                        let blank_picker_row = (field is .Branches) && branch_zone_row(s, row.to_u64()) && branch_row_at(s, col.to_u64(), row.to_u64()) is .None
+                        if !blank_picker_row {
+                            s.field = field
+                        }
+                        return tui.Action.Redraw
+                    },
+                    .None => (),
+                }
+            }
+            return tui.Action.None
+        },
+        _ => (),
+    }
+    let (code, mods, kind) = match key_parts(ev) {
+        .Some(parts) => parts,
+        .None => return tui.Action.None,
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    if kind == terminal.KEY_PRESS && tui.matches_chord(tui.chord('t', terminal.MOD_CTRL), ev) {
+        s.dry_run = !s.dry_run
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ESCAPE {
+        cancel_trigger(mut s)
+        s.mode = UiMode.Normal
+        s.error = ""
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        submit_trigger(mut s, sinks)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_TAB {
+        // The runtime also handles Tab, cycling its focus between the two
+        // text inputs (the picker is not a focusable widget). Mirror that
+        // cycle here — based on the runtime focus mirrored at draw time —
+        // instead of cycling all three app fields, which would fall out of
+        // phase with the runtime's two stops.
+        let next = match s.focused_input {
+            FormField.Ref => FormField.Inputs,
+            _ => FormField.Ref,
+        }
+        s.focused_input = next
+        s.field = next
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        match s.field {
+            FormField.Branches => step_branch(mut s, 1),
+            FormField.Inputs => (),
+            FormField.Ref => {
+                if s.branches.len() > 0 {
+                    s.field = FormField.Branches
+                    let synced = match s.branches.get_view(s.branch_sel) {
+                        .Some(branch) => branch.name == s.ref_input.text(),
+                        .None => false,
+                    }
+                    if synced {
+                        step_branch(mut s, 1)
+                    } else {
+                        select_branch(mut s, s.branch_sel)
+                    }
+                } else {
+                    s.field = FormField.Inputs
+                }
+            },
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP {
+        match s.field {
+            FormField.Branches => step_branch(mut s, -1),
+            FormField.Ref => (),
+            FormField.Inputs => {
+                if s.branches.len() > 0 {
+                    s.field = FormField.Branches
+                    step_branch(mut s, -1)
+                } else {
+                    s.field = FormField.Ref
+                }
+            },
+        }
+        return tui.Action.Redraw
+    }
+    let key = tui.KeyEvent { code, mods, kind }
+    let action = match s.field {
+        FormField.Ref => s.ref_input.handle_key(key),
+        FormField.Inputs => s.inputs_input.handle_key(key),
+        FormField.Branches => {
+            if presses('j', ev) {
+                step_branch(mut s, 1)
+                tui.InputAction.Changed
+            } else if presses('k', ev) {
+                step_branch(mut s, -1)
+                tui.InputAction.Changed
+            } else {
+                tui.InputAction.None
+            }
+        },
+    }
+    match action {
+        tui.InputAction.Submit => {
+            submit_trigger(mut s, sinks)
+            tui.Action.Redraw
+        },
+        tui.InputAction.Changed => tui.Action.Redraw,
+        tui.InputAction.Cancel => {
+            cancel_trigger(mut s)
+            s.mode = UiMode.Normal
+            tui.Action.Redraw
+        },
+        tui.InputAction.None => tui.Action.None,
+    }
+}
+
+priv fn on_event_inputs_view(mut s: GhwState, ev: terminal.Event) -> tui.Action {
+    match ev {
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                let next = s.inputs_scroll + 3
+                s.inputs_scroll = if next < s.inputs.len() { next } else if s.inputs.len() == 0 { 0 } else { s.inputs.len() - 1 }
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                s.inputs_scroll = if s.inputs_scroll >= 3 { s.inputs_scroll - 3 } else { 0 }
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        _ => (),
+    }
+    let (code, _, kind) = match key_parts(ev) {
+        .Some(parts) => parts,
+        .None => return tui.Action.None,
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    if code == terminal.KEY_DOWN || presses('j', ev) {
+        if s.inputs_scroll + 1 < s.inputs.len() { s.inputs_scroll += 1 }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP || presses('k', ev) {
+        if s.inputs_scroll > 0 { s.inputs_scroll -= 1 }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || presses('q', ev) || presses('i', ev) {
+        s.mode = UiMode.Normal
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+priv fn step_runs_list(mut s: GhwState, delta: i64) {
+    match s.run_level {
+        RunLevel.Jobs => {
+            if s.jobs.len() == 0 { return }
+            s.job_sel = std.num.clamp<i64>(s.job_sel.to_i64() + delta, 0, s.jobs.len().to_i64() - 1).to_u64()
+            s.step_sel = 0
+            s.step_scroll = 0
+        },
+        RunLevel.Steps => {
+            let len = match selected_job_idx(s) {
+                .Some(i) => s.jobs[i].steps.len(),
+                .None => 0,
+            }
+            if len == 0 { return }
+            s.step_sel = std.num.clamp<i64>(s.step_sel.to_i64() + delta, 0, len.to_i64() - 1).to_u64()
+        },
+    }
+}
+
+priv fn open_selected_step_logs(mut s: GhwState, sinks: LoadSinks) {
+    let ji = match selected_job_idx(s) {
+        .Some(i) => i,
+        .None => {
+            s.error = "no job selected"
+            return
+        },
+    }
+    let step = match selected_step(s) {
+        .Some(st) => st,
+        .None => {
+            s.error = "no step selected"
+            return
+        },
+    }
+    let job_id = s.jobs[ji].id
+    let job_name = s.jobs[ji].name.clone()
+    s.mode = UiMode.LogsView
+    s.error = ""
+    request_step_logs(mut s, sinks, job_id, job_name, step.number, step.name.clone(), step.status == "completed")
+}
+
+priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
+    match ev {
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+                step_runs_list(mut s, if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { -3 })
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        _ => (),
+    }
+    let (code, _, kind) = match key_parts(ev) {
+        .Some(parts) => parts,
+        .None => return tui.Action.None,
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    if code == terminal.KEY_ESCAPE {
+        s.error = ""
+        match s.run_level {
+            RunLevel.Steps => s.run_level = RunLevel.Jobs,
+            RunLevel.Jobs => s.mode = UiMode.Normal,
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN || presses('j', ev) {
+        step_runs_list(mut s, 1)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP || presses('k', ev) {
+        step_runs_list(mut s, -1)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        step_runs_list(mut s, 10)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        step_runs_list(mut s, -10)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_HOME || presses('g', ev) {
+        step_runs_list(mut s, -1000000)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_END || presses('G', ev) {
+        step_runs_list(mut s, 1000000)
+        return tui.Action.Redraw
+    }
+    if presses('r', ev) {
+        request_account_jobs_load(mut s, sinks)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER || presses('l', ev) || code == terminal.KEY_RIGHT {
+        match s.run_level {
+            RunLevel.Jobs => {
+                match selected_job_idx(s) {
+                    .Some(_) => {
+                        s.run_level = RunLevel.Steps
+                        s.step_sel = 0
+                        s.step_scroll = 0
+                    },
+                    .None => s.error = "no job selected",
+                }
+                return tui.Action.Redraw
+            },
+            RunLevel.Steps => {
+                open_selected_step_logs(mut s, sinks)
+                return tui.Action.Redraw
+            },
+        }
+    }
+    if code == terminal.KEY_LEFT || presses('h', ev) {
+        match s.run_level {
+            RunLevel.Steps => s.run_level = RunLevel.Jobs,
+            RunLevel.Jobs => (),
+        }
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+priv fn on_event_logs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
+    match ev {
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                let max_scroll = log_max_scroll(s)
+                let next = s.log_scroll + 3
+                s.log_scroll = if next > max_scroll { max_scroll } else { next }
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                s.log_scroll = if s.log_scroll >= 3 { s.log_scroll - 3 } else { 0 }
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
+        _ => (),
+    }
+    let (code, _, kind) = match key_parts(ev) {
+        .Some(parts) => parts,
+        .None => return tui.Action.None,
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+        s.mode = UiMode.RunsView
+        s.run_level = RunLevel.Steps
+        s.error = ""
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN || presses('j', ev) {
+        if s.log_scroll < log_max_scroll(s) { s.log_scroll += 1 }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP || presses('k', ev) {
+        if s.log_scroll > 0 { s.log_scroll -= 1 }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let max_scroll = log_max_scroll(s)
+        let next = s.log_scroll + 10
+        s.log_scroll = if next > max_scroll { max_scroll } else { next }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        s.log_scroll = if s.log_scroll >= 10 { s.log_scroll - 10 } else { 0 }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_HOME || presses('g', ev) {
+        s.log_scroll = 0
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_END || presses('G', ev) {
+        s.log_scroll = log_max_scroll(s)
+        return tui.Action.Redraw
+    }
+    if presses('r', ev) {
+        let done = match selected_step(s) {
+            .Some(st) => st.status == "completed",
+            .None => true,
+        }
+        request_step_logs(mut s, sinks, s.log_job_id, s.log_job_name.clone(), s.log_step_number, s.log_step_name.clone(), done)
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+priv fn on_event(mut s: GhwState, ev: terminal.Event, _rx: [u8], sinks: LoadSinks) -> tui.Action {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        return tui.Action.Quit
+    }
+    match s.mode {
+        UiMode.TriggerForm => on_event_form(mut s, ev, sinks),
+        UiMode.InputsView => on_event_inputs_view(mut s, ev),
+        UiMode.RunsView => on_event_runs(mut s, ev, sinks),
+        UiMode.LogsView => on_event_logs(mut s, ev, sinks),
+        UiMode.Normal => on_event_normal(mut s, ev, sinks),
+    }
+}
+
+/// Runs the full-screen terminal UI. Returns a process exit code.
+/// The caller (a program root) provides `http.Client.Host` and the terminal host layers.
+pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64) -> u8 needs { http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let worker_cfg = cfg.clone()
+    let misc_cfg = cfg.clone()
+    let misc_owner = owner.clone()
+    let state = GhwState.new(move cfg, [], owner, limit)
+    let config = tui.RunConfig { title: "ghw", mouse: true }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(64)
+    defer std.sync.Channel.release(inbox)
+    let work_ch = std.sync.Channel.new<LoadRequest>(64)
+    defer std.sync.Channel.release(work_ch)
+    let misc_ch = std.sync.Channel.new<MiscRequest>(64)
+    defer std.sync.Channel.release(misc_ch)
+    let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+    let results_sink = inbox.sink()
+    let misc_results_sink = inbox.sink()
+    let timer_results_sink = inbox.sink()
+    let waker = wake.waker()
+    let misc_waker = wake.waker()
+    let timer_waker = wake.waker()
+    let update_sinks = sinks.shared()
+    // Open the UI immediately; repositories stream in page by page in the background.
+    request_repos_load(mut state, sinks, "loading repositories…")
+    let status = scope {
+        let worker = fork {
+            tui_worker_loop(work_ch, results_sink, waker, worker_cfg)
+        }
+        let misc_worker = fork {
+            tui_misc_worker_loop(misc_ch, misc_results_sink, misc_waker, misc_cfg, misc_owner, limit)
+        }
+        let timer = fork {
+            tui_timer_loop(timer_results_sink, timer_waker)
+        }
+        let run_status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw_view(mut s, mut v) },
+            { mut s, move msg => update_msg(mut s, move msg, update_sinks) },
+            { mut s, ev, rx => on_event(mut s, ev, rx, sinks) },
+        )
+        work_ch.close()
+        misc_ch.close()
+        inbox.close()
+        // Cancel, don't join: a join would wait for a worker's in-flight
+        // HTTP request to finish and for the timer to reach its next
+        // 5-second tick boundary. Cancellation wakes sleeps, channel
+        // receives, and socket waits; the workers' results would only go
+        // to the already-closed inbox.
+        std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move misc_worker)
+        std.tasks.Task.cancel(move timer)
+        run_status
+    }
+    std.sync.Sink.release(move sinks.workflows)
+    std.sync.Sink.release(move sinks.misc)
+    std.sync.Sink.release(move update_sinks.workflows)
+    std.sync.Sink.release(move update_sinks.misc)
+    std.sync.Sink.release(move results_sink)
+    std.sync.Sink.release(move misc_results_sink)
+    std.sync.Sink.release(move timer_results_sink)
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn fake_key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS, key: code, us_key: .Some(code) }
+}
+
+priv fn fake_wheel(kind: u8) -> terminal.Event {
+    terminal.Event.Mouse { kind, button: 0, col: 50, row: 8, mods: 0 }
+}
+
+priv fn fake_click(col: u32, row: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col, row, mods: 0 }
+}
+
+/// Test stand-in for the background loader task: coalesces queued requests to
+/// the newest one (like the real worker), fetches it through the stub client,
+/// and applies the result message.
+priv fn drive_one_load(mut s: GhwState, work_ch: std.sync.Channel<LoadRequest>, sinks: LoadSinks) needs { http.Client } {
+    let req = match work_ch.try_recv() {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    loop {
+        match work_ch.try_recv() {
+            .Ok(newer) => req = newer,
+            .Err(_) => break,
+        }
+    }
+    let msg = run_load_request(s.cfg, req)
+    let _ = update_msg(mut s, move msg, sinks)
+}
+
+/// Test stand-in for the misc worker: runs the oldest queued misc request
+/// through the stub client and applies every resulting message.
+priv fn drive_one_misc(mut s: GhwState, misc_ch: std.sync.Channel<MiscRequest>, sinks: LoadSinks) needs { http.Client, std.tasks.Tasks } {
+    let req = match misc_ch.try_recv() {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    let msgs = run_misc_request(s.cfg, s.owner_arg, s.limit, move req)
+    for msg in move msgs {
+        let _ = update_msg(mut s, move msg, sinks)
+    }
+}
+
+test "window_start keeps the selection visible" {
+    assert window_start(0, 0, 10, 3) == 0
+    assert window_start(0, 2, 10, 3) == 0
+    assert window_start(0, 3, 10, 3) == 1
+    assert window_start(5, 2, 10, 3) == 2
+    assert window_start(9, 9, 10, 3) == 7
+    assert window_start(4, 0, 0, 3) == 0
+}
+
+test "tui main lists keep their last rows on screen" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let repos: Vec<Repo> = []
+        let workflows: Vec<Workflow> = []
+        for i in 0..30u64 {
+            repos.push(Repo { full_name: "anomalyco/repo${i}", name: "repo${i}", default_branch: "main", is_private: false, html_url: "", description: .None })
+            workflows.push(Workflow { id: i + 1, name: "wf${i}", path: "wf${i}.yml", state: "active" })
+        }
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        state.workflows = workflows
+        state.repo_sel = 29
+        state.wf_sel = 29
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.visible == 10
+        assert app.contains("anomalyco/repo27")
+        assert app.contains("anomalyco/repo28")
+        assert app.contains("anomalyco/repo29")
+        assert app.contains("wf27")
+        assert app.contains("wf28")
+        assert app.contains("wf29")
+    }
+}
+
+test "parses comma-separated form inputs" {
+    let inputs = parse_input_list("env=prod, region=eu,,tag=v1")?
+    assert inputs.len() == 3
+    assert inputs.get("region")? == "eu"
+    assert parse_input_list("")?.len() == 0
+    assert (try parse_input_list("noequals")).is_err()
+}
+
+test "tui draws repos and workflows and navigates" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"html_url\":\"https://github.com/anomalyco/blood\",\"description\":\"fast\",\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":true,\"default_branch\":\"main\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/workflows", 200, "{\"total_count\":0,\"workflows\":[]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repos = fetch_repos(cfg, .Some("anomalyco"), 0)?
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        assert state.loading && state.workflows.len() == 0
+        drive_one_load(mut state, work_ch, sinks)
+        assert state.workflows.len() == 2 && !state.loading
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("anomalyco/blood")
+        assert app.contains(".github/workflows/ci.yml")
+        assert app.contains("Repositories (active)")
+        let quit = on_event(mut state, fake_key('q'), [], sinks)
+        assert quit == tui.Action.Quit
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.pane is Pane.Workflows
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.wf_sel == 1
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        assert state.wf_sel == 1
+        let _ = on_event(mut state, fake_key('k'), [], sinks)
+        assert state.wf_sel == 0
+        let _ = on_event(mut state, fake_key('k'), [], sinks)
+        assert state.wf_sel == 0
+        let _ = on_event(mut state, fake_key(terminal.KEY_END), [], sinks)
+        assert state.wf_sel == 1
+        let _ = on_event(mut state, fake_key('g'), [], sinks)
+        assert state.wf_sel == 0
+        let _ = on_event(mut state, fake_key('G'), [], sinks)
+        assert state.wf_sel == 1
+        state.visible = 1
+        let _ = on_event(mut state, fake_key(terminal.KEY_HOME), [], sinks)
+        assert state.wf_sel == 0
+        let _ = on_event(mut state, fake_key(terminal.KEY_PAGE_DOWN), [], sinks)
+        assert state.wf_sel == 1
+        let _ = on_event(mut state, fake_key(terminal.KEY_PAGE_UP), [], sinks)
+        assert state.wf_sel == 0
+        let _ = on_event(mut state, fake_wheel(terminal.MOUSE_SCROLL_DOWN), [], sinks)
+        assert state.wf_sel == 1
+        let _ = on_event(mut state, fake_wheel(terminal.MOUSE_SCROLL_UP), [], sinks)
+        assert state.wf_sel == 0
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.pane is Pane.Repos
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.pane is Pane.Workflows
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui mouse clicks and wheel act on the panel under the pointer" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"html_url\":\"https://github.com/anomalyco/blood\",\"description\":\"fast\",\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":true,\"default_branch\":\"main\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repos = fetch_repos(cfg, .Some("anomalyco"), 0)?
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        drive_one_load(mut state, work_ch, sinks)
+        assert state.workflows.len() == 2
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.cols == 80
+        // Click the second workflow row (right panel, second content row).
+        let _ = on_event(mut state, fake_click(50, 7), [], sinks)
+        assert state.pane is Pane.Workflows && state.wf_sel == 1
+        // Wheel over the repos panel moves the repo selection, without
+        // stealing keyboard focus from the workflows pane.
+        let wheel_over_repos = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 10, row: 8, mods: 0 }
+        let _ = on_event(mut state, wheel_over_repos, [], sinks)
+        assert state.repo_sel == 1 && state.pane is Pane.Workflows
+        // Click the first repo row: focuses Repos and selects it (its
+        // workflows reload in the background, clearing the old list).
+        let _ = on_event(mut state, fake_click(10, 6), [], sinks)
+        assert state.pane is Pane.Repos && state.repo_sel == 0
+        drive_one_load(mut state, work_ch, sinks)
+        assert state.workflows.len() == 2 && state.wf_sel == 0
+        // Clicking it again (already selected and active) moves to Workflows.
+        let _ = on_event(mut state, fake_click(10, 6), [], sinks)
+        assert state.pane is Pane.Workflows
+        // First click on the second workflow selects it; clicking it again
+        // (already selected and active) starts its trigger form.
+        let _ = on_event(mut state, fake_click(50, 7), [], sinks)
+        assert state.wf_sel == 1 && !state.inputs_loading
+        let _ = on_event(mut state, fake_click(50, 7), [], sinks)
+        assert state.inputs_loading
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui trigger form sends inputs" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"dev\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        required: true\n        options: [prod, dev]\n")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/branches", 200, "[{\"name\":\"dev\",\"protected\":false},{\"name\":\"main\",\"protected\":true}]")
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/workflows/ci.yml/dispatches", 204, "")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repos = fetch_repos(cfg, .Some("anomalyco"), 0)?
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        drive_one_load(mut state, work_ch, sinks)
+        state.pane = Pane.Workflows
+        open_trigger_form(mut state, sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.mode is UiMode.TriggerForm
+        assert state.inputs.len() == 1 && state.inputs[0].name == "env"
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.field is FormField.Inputs
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.field is FormField.Ref
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.field is FormField.Inputs
+        for byte in std.bytes.of_str("region=eu") {
+            let _ = on_event(mut state, fake_key(byte.to_u32()), [], sinks)
+        }
+        assert state.inputs_input.text() == "region=eu"
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        assert state.mode is UiMode.TriggerForm && state.trigger_pending
+        drive_one_misc(mut state, misc_ch, sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.mode is UiMode.Normal
+        assert state.status.contains("triggered ci.yml in anomalyco/blood at dev")
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() >= 3
+        let last = requests[requests.len() - 1].clone()
+        match last.body {
+            .Json { data } => assert data.contains("\"region\":\"eu\"") && data.contains("\"ref\":\"dev\""),
+            _ => assert false,
+        }
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui trigger form opens cleanly for a workflow without workflow_dispatch" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":200633595,\"name\":\"Build and Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/release.yml", 200, "name: Build and Release\n\non:\n  push:\n    branches:\n      - main\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/branches", 200, "[]")
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/workflows/release.yml/dispatches", 422, "{\"message\":\"Workflow does not have workflow_dispatch trigger\"}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        drive_one_load(mut state, work_ch, sinks)
+        state.pane = Pane.Workflows
+        open_trigger_form(mut state, sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.mode is UiMode.TriggerForm && state.inputs.len() == 0 && state.error.len() == 0
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("Trigger workflow")
+        assert app.contains("no workflow_dispatch inputs defined")
+        assert !app.contains("no on.workflow_dispatch trigger found")
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        assert state.mode is UiMode.TriggerForm && state.trigger_pending
+        drive_one_misc(mut state, misc_ch, sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.mode is UiMode.TriggerForm && !state.trigger_pending
+        assert state.error.contains("422") && state.error.contains("does not have workflow_dispatch")
+        let requests = http.ClientStubCtrl.requests()
+        let last = requests[requests.len() - 1].clone()
+        assert last.url.contains("/actions/workflows/release.yml/dispatches")
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui trigger form typing follows the clicked field" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch: # manual run\n    inputs:\n      branch: # the branch\n        description: Branch to run\n        required: true\n        type: string\n")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/branches", 200, "[{\"name\":\"dev\",\"protected\":false},{\"name\":\"main\",\"protected\":false},{\"name\":\"feature-x\",\"protected\":true}]")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        drive_one_load(mut state, work_ch, sinks)
+        state.pane = Pane.Workflows
+        open_trigger_form(mut state, sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.mode is UiMode.TriggerForm && state.inputs.len() == 1 && state.inputs[0].name == "branch"
+        assert state.branches.len() == 3 && state.branch_sel == 0
+        assert state.field is FormField.Ref && state.ref_input.text() == "dev"
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.rows == 24 && app.row(8).contains("dev") && app.row(16).contains("env=prod")
+        assert app.contains("feature-x")
+        // Keyboard typing reaches the ref field through the runtime route.
+        let routed = app.press('x', 0)
+        assert routed is .None
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.ref_input.text() == "devx"
+        // Clicking the inputs field (runtime focus follows the click; the
+        // app handler must sync its field) redirects typing there.
+        let clicked = app.click(20, 16)
+        assert clicked is .None
+        let _ = on_event(mut state, fake_click(20, 16), [], sinks)
+        assert state.field is FormField.Inputs
+        let routed2 = app.press('z', 0)
+        assert routed2 is .None
+        let _ = on_event(mut state, fake_key('z'), [], sinks)
+        assert state.inputs_input.text() == "z" && state.ref_input.text() == "devx"
+        // Clicking back on the ref field returns typing to the branch.
+        let clicked_ref = app.click(20, 8)
+        assert clicked_ref is .None
+        let _ = on_event(mut state, fake_click(20, 8), [], sinks)
+        assert state.field is FormField.Ref
+        let _ = on_event(mut state, fake_key('y'), [], sinks)
+        assert state.ref_input.text() == "devxy"
+        // Down from a ref that names no branch ("devxy") enters the branch
+        // picker at its first branch; j moves it further, and clicking a
+        // branch row selects that branch.
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.field is FormField.Branches && state.branch_sel == 0 && state.ref_input.text() == "dev"
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        assert state.branch_sel == 1 && state.ref_input.text() == "main"
+        let clicked_branch = app.click(20, 11)
+        assert clicked_branch is .None
+        let _ = on_event(mut state, fake_click(20, 11), [], sinks)
+        assert state.field is FormField.Branches && state.branch_sel == 0 && state.ref_input.text() == "dev"
+        // Tab leaves the picker to the next text field after the runtime's
+        // focused input, staying in phase with the runtime's own Tab cycle.
+        let routed_tab = app.press(terminal.KEY_TAB, 0)
+        assert routed_tab is .None
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.field is FormField.Inputs
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.focused_input is FormField.Inputs
+        let routed_tab2 = app.press(terminal.KEY_TAB, 0)
+        assert routed_tab2 is .None
+        let _ = on_event(mut state, fake_key(terminal.KEY_TAB), [], sinks)
+        assert state.field is FormField.Ref
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.focused_input is FormField.Ref
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui inputs view loads workflow inputs" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        description: Where to deploy\n        type: choice\n        required: true\n        options: [prod, dev]\n")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        drive_one_load(mut state, work_ch, sinks)
+        let _ = on_event(mut state, fake_key('i'), [], sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.mode is UiMode.InputsView
+        assert state.inputs.len() == 1 && state.inputs[0].description == "Where to deploy"
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("Where to deploy")
+        assert app.contains("prod, dev")
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert state.mode is UiMode.Normal
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui filter narrows repos and preserves selection" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":false,\"default_branch\":\"main\"},{\"name\":\"apple\",\"full_name\":\"anomalyco/apple\",\"private\":false,\"default_branch\":\"main\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/apple/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":9,\"name\":\"Apple CI\",\"path\":\".github/workflows/apple.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/workflows", 200, "{\"total_count\":0,\"workflows\":[]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repos = fetch_repos(cfg, .Some("anomalyco"), 0)?
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        drive_one_load(mut state, work_ch, sinks)
+        let _ = on_event(mut state, fake_key('/'), [], sinks)
+        assert state.filtering
+        for byte in std.bytes.of_str("app") {
+            let _ = on_event(mut state, fake_key(byte.to_u32()), [], sinks)
+        }
+        assert state.repo_filter.text() == "app"
+        assert repo_visible_indices(state).len() == 1
+        let selected = selected_repo(state) ?? Repo { full_name: "", name: "", default_branch: "", is_private: false, html_url: "", description: .None }
+        assert selected.full_name == "anomalyco/apple"
+        assert state.loading
+        drive_one_load(mut state, work_ch, sinks)
+        assert state.workflows.len() == 1 && state.workflows[0].path.contains("apple.yml")
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert !state.filtering
+        assert state.repo_filter.text().len() == 0
+        assert repo_visible_indices(state).len() == 3
+        let selected_after = selected_repo(state) ?? Repo { full_name: "", name: "", default_branch: "", is_private: false, html_url: "", description: .None }
+        assert selected_after.full_name == "anomalyco/apple"
+        assert state.repo_sel == 2
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui load requests coalesce to the newest repo" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":false,\"default_branch\":\"main\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/workflows", 200, "{\"total_count\":0,\"workflows\":[]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repos = fetch_repos(cfg, .Some("anomalyco"), 0)?
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.repo_sel == 1 && state.loading
+        // One drive coalesces both queued requests to the newest (other):
+        // the superseded blood request is dropped without being fetched.
+        drive_one_load(mut state, work_ch, sinks)
+        assert state.workflows.len() == 0 && !state.loading
+        assert cached_workflows(state, "anomalyco/blood") is .None
+        let _ = on_event(mut state, fake_key(terminal.KEY_UP), [], sinks)
+        assert state.loading
+        drive_one_load(mut state, work_ch, sinks)
+        assert state.workflows.len() == 2 && !state.loading
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui running jobs window shows every repo's running jobs and drills to step logs" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs", 200, "{\"total_count\":2,\"workflow_runs\":[{\"id\":55,\"name\":\"CI\",\"workflow_id\":7,\"status\":\"in_progress\",\"conclusion\":null,\"head_branch\":\"main\",\"head_sha\":\"abcdef1234567\",\"event\":\"push\",\"html_url\":\"https://github.com/anomalyco/blood/actions/runs/55\",\"created_at\":\"2026-01-01T00:00:00Z\",\"run_number\":9},{\"id\":54,\"name\":\"CI\",\"workflow_id\":7,\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\",\"event\":\"push\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs/55/jobs", 200, "{\"total_count\":3,\"jobs\":[{\"id\":99,\"run_id\":55,\"name\":\"build\",\"status\":\"in_progress\",\"conclusion\":null,\"html_url\":\"\",\"steps\":[{\"name\":\"Set up job\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":1},{\"name\":\"Checkout\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":2},{\"name\":\"Build\",\"status\":\"in_progress\",\"conclusion\":null,\"number\":3}]},{\"id\":98,\"run_id\":55,\"name\":\"cleanup\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"\",\"steps\":[{\"name\":\"Clean\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":1}]},{\"id\":97,\"run_id\":55,\"name\":\"package\",\"status\":\"queued\",\"conclusion\":null,\"html_url\":\"\",\"steps\":[]}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/runs", 200, "{\"total_count\":1,\"workflow_runs\":[{\"id\":77,\"name\":\"Deploy\",\"workflow_id\":9,\"status\":\"in_progress\",\"conclusion\":null,\"head_branch\":\"main\",\"head_sha\":\"1234567\",\"event\":\"push\",\"created_at\":\"2026-01-01T00:00:00Z\",\"run_number\":4}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/runs/77/jobs", 200, "{\"total_count\":1,\"jobs\":[{\"id\":44,\"run_id\":77,\"name\":\"deploy\",\"status\":\"in_progress\",\"conclusion\":null,\"html_url\":\"\",\"steps\":[{\"name\":\"Deploy\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":1},{\"name\":\"Verify\",\"status\":\"in_progress\",\"number\":2}]}]}")
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        headers.set("Location", "https://blob.example.test/step2.log")?
+        let route = http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/repos/anomalyco/blood/actions/jobs/99/steps/2/logs" }, 302, move headers, [])
+        http.ClientStubCtrl.add_route(route)
+        http.ClientStubCtrl.on_get("/step2.log", 200, "2026-01-01T00:00:00.0000000Z checking out\n2026-01-01T00:00:01.0000000Z done\n")
+        let deploy_headers: http.ClientHeaders = http.ClientHeaders.new()
+        deploy_headers.set("Location", "https://blob.example.test/deploy.log")?
+        let deploy_route = http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/repos/anomalyco/other/actions/jobs/44/steps/1/logs" }, 302, move deploy_headers, [])
+        http.ClientStubCtrl.add_route(deploy_route)
+        http.ClientStubCtrl.on_get("/deploy.log", 200, "2026-01-01T00:00:00.0000000Z deploying\n2026-01-01T00:00:01.0000000Z released\n")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let other = Repo { full_name: "anomalyco/other", name: "other", default_branch: "main", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo, other], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let _ = on_event(mut state, fake_key('J'), [], sinks)
+        assert state.mode is UiMode.RunsView && state.run_level is RunLevel.Jobs && state.jobs_loading
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.jobs.len() == 3 && !state.jobs_loading
+        assert state.jobs[0].id == 99 && state.jobs[0].repo_full_name == "anomalyco/blood"
+        assert state.jobs[1].id == 97 && state.jobs[1].status == "queued"
+        assert state.jobs[2].id == 44 && state.jobs[2].repo_full_name == "anomalyco/other"
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("Running jobs — entire account")
+        assert app.contains("anomalyco/blood")
+        assert app.contains("anomalyco/other")
+        assert app.contains("build")
+        assert app.contains("deploy")
+        assert app.contains("queued")
+        assert !app.contains("cleanup")
+        // The other repo's job: steps, then its logs fetched from that repo.
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        assert state.job_sel == 2
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        assert state.run_level is RunLevel.Steps && state.step_sel == 0
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        assert state.mode is UiMode.LogsView && state.logs_loading
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.logs_available && state.log_lines[0] == "deploying" && state.log_lines[1] == "released"
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert state.mode is UiMode.RunsView && state.run_level is RunLevel.Steps
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert state.run_level is RunLevel.Jobs
+        // Back to blood's build job, whose running step has no logs yet.
+        let _ = on_event(mut state, fake_key('k'), [], sinks)
+        let _ = on_event(mut state, fake_key('k'), [], sinks)
+        assert state.job_sel == 0
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        assert state.run_level is RunLevel.Steps && state.step_sel == 0
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        assert state.step_sel == 2
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        assert state.mode is UiMode.LogsView && !state.logs_available
+        assert state.log_lines[0].contains("not available")
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert state.mode is UiMode.RunsView && state.run_level is RunLevel.Steps
+        let _ = on_event(mut state, fake_key('k'), [], sinks)
+        assert state.step_sel == 1
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        assert state.mode is UiMode.LogsView && state.logs_loading
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.logs_available && state.log_lines[0] == "checking out" && state.log_lines[1] == "done"
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("checking out")
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert state.run_level is RunLevel.Jobs
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert state.mode is UiMode.Normal
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui clicks stay inside the clicked panel" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let repos: Vec<Repo> = []
+        let workflows: Vec<Workflow> = []
+        for i in 0..30u64 {
+            repos.push(Repo { full_name: "anomalyco/repo${i}", name: "repo${i}", default_branch: "main", is_private: false, html_url: "", description: .None })
+            workflows.push(Workflow { id: i + 1, name: "wf${i}", path: "wf${i}.yml", state: "active" })
+        }
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        state.workflows = workflows
+        refresh_wf_cache(mut state)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.visible == 10 && state.repo_sel == 0 && state.wf_sel == 0
+        // The panel bottom border (row 16) and the details line below the
+        // panels (row 18) must not select invisible items.
+        let _ = on_event(mut state, fake_click(10, 16), [], sinks)
+        assert state.repo_sel == 0
+        let _ = on_event(mut state, fake_click(10, 18), [], sinks)
+        assert state.repo_sel == 0
+        // The last visible content row (15) selects the tenth item.
+        let _ = on_event(mut state, fake_click(10, 15), [], sinks)
+        assert state.repo_sel == 9
+        // Clicking the other panel while filtering leaves filter mode behind.
+        state.filtering = true
+        let _ = on_event(mut state, fake_click(50, 6), [], sinks)
+        assert state.pane is Pane.Workflows && !state.filtering
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui inputs fetch follows the latest workflow selection" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        description: CI env\n        default: from-ci\n")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/release.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      channel:\n        description: Release channel\n        default: from-release\n")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        request_workflows_load(mut state, sinks)
+        drive_one_load(mut state, work_ch, sinks)
+        assert state.workflows.len() == 2 && state.wf_sel == 0
+        // Start the inputs view for CI (first workflow), move to Release,
+        // then press Enter: the form must be built for Release, not CI.
+        let _ = on_event(mut state, fake_key('i'), [], sinks)
+        assert state.inputs_loading
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.wf_sel == 1
+        let _ = on_event(mut state, fake_key(terminal.KEY_ENTER), [], sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert state.mode is UiMode.TriggerForm
+        assert state.inputs_title == ".github/workflows/release.yml"
+        assert state.inputs.len() == 1 && state.inputs[0].name == "channel"
+        assert state.inputs_input.text() == "channel=from-release"
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui late completions do not hijack navigation" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        // Step logs landing after Esc back to the runs list.
+        state.mode = UiMode.RunsView
+        state.log_job_id = 99
+        state.log_step_number = 2
+        state.logs_gen = 3
+        state.logs_loading = true
+        let _ = update_msg(mut state, Msg.StepLogsLoaded { gen: 3, job_id: 99, job_name: "build", step_number: 2, step_name: "Build", lines: ["hello"], error: "" }, sinks)
+        assert state.mode is UiMode.RunsView && state.log_lines.len() == 1
+        // Inputs landing after J opened the runs view.
+        state.inputs_gen = 4
+        state.inputs_loading = true
+        state.inputs_purpose = InputsPurpose.OpenForm
+        let one: Vec<WorkflowInput> = [WorkflowInput { name: "env", description: "", required: false, default_value: "", input_type: "string", options: [] }]
+        let _ = update_msg(mut state, Msg.InputsLoaded { gen: 4, workflow_path: ".github/workflows/ci.yml", inputs: move one, error: "" }, sinks)
+        assert state.mode is UiMode.RunsView && state.inputs.len() == 1
+        // Tick retries a not-yet-available log but not a permanent failure.
+        state.mode = UiMode.LogsView
+        state.logs_available = false
+        state.logs_loading = false
+        state.log_lines = ["Step log could not be loaded.", "boom"]
+        let _ = update_msg(mut state, Msg.Tick, sinks)
+        assert !state.logs_loading
+        state.log_lines = ["Logs are not available for this step yet.", "later"]
+        let _ = update_msg(mut state, Msg.Tick, sinks)
+        assert state.logs_loading
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui workflow load queue failure does not stick loading" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(1)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let _ = sinks.workflows.try_send(LoadRequest { full_name: "anomalyco/blood", gen: 0 })
+        request_workflows_load(mut state, sinks)
+        assert !state.loading && state.error.len() > 0
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui esc cancels pending trigger and empty selection clears workflows" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        state.workflows = [Workflow { id: 7, name: "CI", path: ".github/workflows/ci.yml", state: "active" }]
+        refresh_wf_cache(mut state)
+        state.repo_filter.set_text("zzzz")
+        clamp_repo_sel(mut state, sinks, .None)
+        assert state.workflows.len() == 0
+        state.mode = UiMode.TriggerForm
+        state.trigger_pending = true
+        state.trigger_gen = 5
+        let _ = on_event(mut state, fake_key(terminal.KEY_ESCAPE), [], sinks)
+        assert state.mode is UiMode.Normal && !state.trigger_pending && state.trigger_gen == 6
+        state.repos_gen = 7
+        state.repos_loading = true
+        let _ = update_msg(mut state, Msg.ReposLoaded { gen: 7, repos: [], append: true, done: true, error: "boom" }, sinks)
+        assert state.status.contains("refresh incomplete") && state.error.len() == 0 && state.repos.len() == 1 && !state.repos_loading
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui entering branch picker from a custom ref picks the first branch" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        state.mode = UiMode.TriggerForm
+        state.field = FormField.Ref
+        state.branches = [Branch { name: "dev", protected: false }, Branch { name: "main", protected: true }]
+        state.branch_sel = 0
+        state.ref_input.set_text("custom-branch")
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.field is FormField.Branches && state.branch_sel == 0 && state.ref_input.text() == "dev"
+        state.field = FormField.Ref
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.branch_sel == 1 && state.ref_input.text() == "main"
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui trigger form spacing on tall terminals" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        state.workflows = [Workflow { id: 7, name: "CI", path: ".github/workflows/ci.yml", state: "active" }]
+        refresh_wf_cache(mut state)
+        state.mode = UiMode.TriggerForm
+        state.field = FormField.Ref
+        state.branches = [Branch { name: "dev", protected: false }, Branch { name: "main", protected: true }]
+        state.branch_sel = 0
+        state.ref_input.set_text("dev")
+        let app = tui.TestApp.new<Msg>(80, 30)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.rows == 30
+        // 27-row modal centered at row 1: ref text at row 10, first branch
+        // at row 14, inputs placeholder at row 20 (blank spacer rows between
+        // the groups).
+        assert app.row(10).contains("dev")
+        assert app.row(14).contains("dev")
+        assert app.row(20).contains("env=prod")
+        let _ = on_event(mut state, fake_click(20, 20), [], sinks)
+        assert state.field is FormField.Inputs
+        let _ = on_event(mut state, fake_click(20, 10), [], sinks)
+        assert state.field is FormField.Ref
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui scan failures are status notes unless nothing loaded" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        // Partial account scan (jobs loaded, one repo failed): no error
+        // banner, and a fresher status message is not clobbered.
+        state.jobs_gen = 9
+        state.jobs_loading = true
+        state.status = "triggered ci.yml in anomalyco/blood at dev"
+        let job = Job { id: 99, run_id: 55, name: "build", status: "in_progress", conclusion: "", html_url: "", steps: [], repo_full_name: "anomalyco/blood" }
+        let _ = update_msg(mut state, Msg.JobsLoaded { gen: 9, jobs: [job], error: "anomalyco/other: Not Found" }, sinks)
+        assert state.error.len() == 0 && state.jobs.len() == 1 && !state.jobs_loading
+        assert state.status.contains("triggered ci.yml")
+        // Total scan failure (nothing loaded): that is an error.
+        state.jobs_gen = 10
+        state.jobs_loading = true
+        state.status = ""
+        let _ = update_msg(mut state, Msg.JobsLoaded { gen: 10, jobs: [], error: "all repos failed" }, sinks)
+        assert state.error == "all repos failed" && state.jobs.len() == 0
+        // A selected repo whose workflows cannot be listed: status note.
+        state.error = ""
+        state.status = ""
+        state.load_gen = 11
+        state.loading = true
+        state.load_pending_for = "anomalyco/blood"
+        let _ = update_msg(mut state, Msg.WorkflowsLoaded { full_name: "anomalyco/blood", gen: 11, workflows: [], error: "Not Found" }, sinks)
+        assert state.error.len() == 0 && state.status.contains("workflows unavailable") && !state.loading
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui log viewer up and down move the window on every press" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let lines: Vec<str> = []
+        for i in 0..20u64 {
+            lines.push("line${i}")
+        }
+        state.log_lines = lines
+        state.mode = UiMode.LogsView
+        state.log_scroll = 0
+        // End lands on the last full window (20 lines, 12 drawn): offset 8,
+        // not the last line.
+        let _ = on_event(mut state, fake_key(terminal.KEY_END), [], sinks)
+        assert state.log_scroll == 8
+        // Repeated Up presses move the window immediately from there.
+        let _ = on_event(mut state, fake_key(terminal.KEY_UP), [], sinks)
+        assert state.log_scroll == 7
+        let _ = on_event(mut state, fake_key(terminal.KEY_UP), [], sinks)
+        assert state.log_scroll == 6
+        let _ = on_event(mut state, fake_key('k'), [], sinks)
+        assert state.log_scroll == 5
+        // Down moves back and clamps at the last window.
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.log_scroll == 6
+        let _ = on_event(mut state, fake_key(terminal.KEY_END), [], sinks)
+        let _ = on_event(mut state, fake_key(terminal.KEY_DOWN), [], sinks)
+        assert state.log_scroll == 8
+        let _ = on_event(mut state, fake_key(terminal.KEY_HOME), [], sinks)
+        assert state.log_scroll == 0
+        let _ = on_event(mut state, fake_key(terminal.KEY_PAGE_DOWN), [], sinks)
+        assert state.log_scroll == 8
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}

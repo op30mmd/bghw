@@ -1,0 +1,1936 @@
+namespace ghw
+
+/// Error reported to the user as `ghw: <message>` with exit code 1.
+pub struct Failure {
+    pub message: str,
+}
+
+/// GitHub API connection settings, taken from the environment.
+pub struct Config {
+    pub base: str,
+    pub token: str,
+}
+
+/// One repository returned by the GitHub API.
+pub struct Repo {
+    pub full_name: str,
+    pub name: str,
+    pub default_branch: str,
+    pub is_private: bool,
+    pub html_url: str,
+    pub description: Option<str>,
+}
+
+/// One branch returned by the GitHub API.
+pub struct Branch {
+    pub name: str,
+    pub protected: bool,
+}
+
+/// One Actions workflow returned by the GitHub API.
+pub struct Workflow {
+    pub id: u64,
+    pub name: str,
+    pub path: str,
+    pub state: str,
+}
+
+/// One `workflow_dispatch` input parsed from a workflow file.
+pub struct WorkflowInput {
+    pub name: str,
+    pub description: str,
+    pub required: bool,
+    pub default_value: str,
+    pub input_type: str,
+    pub options: Vec<str>,
+}
+
+/// One workflow run returned by the GitHub API.
+pub struct Run {
+    pub id: u64,
+    pub name: str,
+    pub workflow_id: u64,
+    pub status: str,
+    pub conclusion: str,
+    pub head_branch: str,
+    pub head_sha: str,
+    pub event: str,
+    pub html_url: str,
+    pub created_at: str,
+    pub run_number: u64,
+}
+
+/// One step of a workflow job.
+pub struct Step {
+    pub number: u64,
+    pub name: str,
+    pub status: str,
+    pub conclusion: str,
+    pub started_at: str,
+    pub completed_at: str,
+}
+
+/// One job of a workflow run, with its steps. `repo_full_name` is stamped by
+/// the fetch helpers (it is empty in freshly parsed JSON), so a job fetched
+/// for the whole account still knows which repository it belongs to.
+pub struct Job {
+    pub id: u64,
+    pub run_id: u64,
+    pub name: str,
+    pub status: str,
+    pub conclusion: str,
+    pub html_url: str,
+    pub steps: Vec<Step>,
+    pub repo_full_name: str,
+}
+
+/// Whether a run status means it is still queued or executing.
+pub fn run_is_active(status: str) -> bool {
+    status.len() > 0 && status != "completed"
+}
+
+/// Whether a job status means it is queued or executing (not completed).
+pub fn job_is_active(status: str) -> bool {
+    status.len() > 0 && status != "completed"
+}
+
+/// Body of `POST /repos/{owner}/{repo}/actions/workflows/{id}/dispatches`.
+@derive(std.Json)
+pub struct DispatchBody {
+    @std.Json(rename: "ref")
+    pub git_ref: str,
+    @std.Json(omit_empty: true)
+    pub inputs: Map<str, str>,
+}
+
+/// Command-line interface: subcommands are the enum variants.
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "List repositories and the workflows in each (the default with no args)")
+    All {
+        @cli.Command(last_wins: true, value_name: "OWNER", help: "List this owner's repos instead of the token user's")
+        owner: Option<str>,
+        @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Maximum repos to list (0 = all)")
+        limit: u64,
+    },
+    @cli.Command(help: "List repositories only")
+    Repos {
+        @cli.Command(last_wins: true, value_name: "OWNER", help: "List this owner's repos instead of the token user's")
+        owner: Option<str>,
+        @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Maximum repos to list (0 = all)")
+        limit: u64,
+    },
+    @cli.Command(help: "List the workflows in OWNER/REPO")
+    Workflows {
+        @cli.Command(positional: true, value_name: "OWNER/REPO", help: "Repository to list workflows for")
+        repo: str,
+    },
+    @cli.Command(help: "Show the workflow_dispatch inputs WORKFLOW accepts in OWNER/REPO")
+    Inputs {
+        @cli.Command(positional: true, value_name: "OWNER/REPO", help: "Repository holding the workflow")
+        repo: str,
+        @cli.Command(positional: true, value_name: "WORKFLOW", help: "Workflow id, name, or file name such as ci.yml")
+        workflow: str,
+    },
+    @cli.Command(help: "Open the terminal UI")
+    Tui {
+        @cli.Command(last_wins: true, value_name: "OWNER", help: "List this owner's repos instead of the token user's")
+        owner: Option<str>,
+        @cli.Command(last_wins: true, default: "100", value_name: "N", help: "Maximum repos to load (0 = all)")
+        limit: u64,
+    },
+    @cli.Command(help: "Trigger a workflow run (workflow_dispatch)")
+    Trigger {
+        @cli.Command(last_wins: true, long: "ref", value_name: "REF", help: "Branch or tag to run on (default: the repo's default branch)")
+        git_ref: Option<str>,
+        @cli.Command(long: "input", value_name: "KEY=VALUE", help: "A workflow_dispatch input; repeatable")
+        inputs: Vec<str>,
+        @cli.Command(long: "dry-run", help: "Print the request that would be sent, without sending it")
+        dry_run: bool,
+        @cli.Command(positional: true, value_name: "OWNER/REPO", help: "Repository holding the workflow")
+        repo: str,
+        @cli.Command(positional: true, value_name: "WORKFLOW", help: "Workflow id, name, or file name such as ci.yml")
+        workflow: str,
+    },
+    @cli.Command(help: "List queued/in-progress workflow runs in OWNER/REPO")
+    Runs {
+        @cli.Command(long: "all", help: "List recent runs too, not only queued/in-progress ones")
+        all: bool,
+        @cli.Command(positional: true, value_name: "OWNER/REPO", help: "Repository to list runs for")
+        repo: str,
+    },
+    @cli.Command(help: "List every queued/in-progress job across the whole account")
+    Running {
+        @cli.Command(last_wins: true, value_name: "OWNER", help: "List this owner's repos instead of the token user's")
+        owner: Option<str>,
+        @cli.Command(last_wins: true, default: "0", value_name: "N", help: "Maximum repos to scan (0 = all)")
+        limit: u64,
+    },
+    @cli.Command(help: "List the jobs and steps of one workflow run")
+    Jobs {
+        @cli.Command(positional: true, value_name: "OWNER/REPO", help: "Repository holding the run")
+        repo: str,
+        @cli.Command(positional: true, value_name: "RUN_ID", help: "Workflow run id")
+        run_id: u64,
+    },
+    @cli.Command(help: "Print logs of finished steps of a run (GitHub serves no logs for unfinished steps)")
+    Logs {
+        @cli.Command(long: "job", value_name: "JOB_ID", help: "Only this job id")
+        job: Option<u64>,
+        @cli.Command(long: "step", value_name: "STEP", help: "Only this step number")
+        step: Option<u64>,
+        @cli.Command(positional: true, value_name: "OWNER/REPO", help: "Repository holding the run")
+        repo: str,
+        @cli.Command(positional: true, value_name: "RUN_ID", help: "Workflow run id")
+        run_id: u64,
+    },
+}
+
+/// Parses argv (without argv[0]) into a [[Command]].
+pub fn parse_cli(args: Vec<str>) -> Command fails { cli.Usage } {
+    let m = cli.matches(cli.with_version(cli.describe<Command>("ghw"), "0.1.0"), args)?
+    cli.Command.decode<Command>(m, cli.ROOT_CMD)?
+}
+
+priv fn env_base() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("GITHUB_API_URL") ?? "https://api.github.com"
+}
+
+priv fn usable_env_token(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(token) => if valid_token(token) { .Some(token) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn env_token() -> Option<str> needs { std.sys.Env } {
+    match usable_env_token("GITHUB_TOKEN") {
+        .Some(token) => .Some(token),
+        .None => usable_env_token("GH_TOKEN"),
+    }
+}
+
+/// Location of the saved token file: `$GHW_TOKEN_FILE`, else
+/// `$XDG_CONFIG_HOME/ghw/token`, else `~/.config/ghw/token`.
+pub fn token_file_path() -> Option<str> needs { std.sys.Env } {
+    if env_token_path_override() is .Some(p) { return .Some(p) }
+    let root = match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+        .Some(d) => d,
+        .None => match std.sys.home_dir() {
+            .Some(h) => std.path.join(h, ".config"),
+            .None => return .None,
+        },
+    }
+    .Some(std.path.join(std.path.join(root, "ghw"), "token"))
+}
+
+priv fn env_token_path_override() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("GHW_TOKEN_FILE")
+}
+
+/// Reads and trims the saved token, if any. Never displays it.
+pub fn saved_token() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = match token_file_path() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || !valid_token(trimmed) { .None } else { .Some(trimmed.clone()) }
+}
+
+priv fn env_or_saved_config() -> Option<Config> needs { std.sys.Env, std.sys.Fs } {
+    match env_token() {
+        .Some(token) => .Some(Config { base: env_base(), token }),
+        .None => match saved_token() {
+            .Some(token) => .Some(Config { base: env_base(), token }),
+            .None => .None,
+        },
+    }
+}
+
+/// A token must be non-empty printable ASCII without spaces or controls (Bearer-safe).
+pub fn valid_token(token: str) -> bool {
+    if token.len() == 0 { return false }
+    let bytes: [u8] = token
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+priv fn ensure_private_dir(dir: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let cur = ""
+    for part in dir.split("/") {
+        if part.len() == 0 {
+            if cur.len() == 0 { cur = "/" }
+            continue
+        }
+        if cur.len() == 0 {
+            cur = part.clone()
+        } else if cur == "/" {
+            cur = "/$part"
+        } else {
+            cur = "$cur/$part"
+        }
+        try {
+            std.sys.Fs.create_dir_mode(cur, 448u32)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Exists {
+                    ()
+                } else {
+                    fail Failure { message: "could not create config directory $cur ($kind)" }
+                }
+            },
+        }
+    }
+}
+
+/// Saves `token` to `path` atomically as mode 0600 in a 0700 directory chain.
+pub fn save_token_file(path: str, token: str) -> () needs { std.sys.Fs } fails { Failure } {
+    match std.path.parent_view(path) {
+        .Some(dir) => ensure_private_dir(dir)?,
+        .None => (),
+    }
+    let staged = try {
+        std.sys.AtomicFile.create(path, 384u32)?
+    } catch {
+        e => {
+            let kind = e.kind
+            fail Failure { message: "could not save token to $path ($kind)" }
+        },
+    }
+    let wrote = try {
+        std.sys.AtomicFile.write_all(staged, token)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        std.sys.AtomicFile.abort(move staged)
+        fail Failure { message: "could not write token file $path" }
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+    } catch {
+        e => {
+            let kind = e.kind
+            fail Failure { message: "could not save token to $path ($kind)" }
+        },
+    }
+}
+
+priv fn prompt_and_save_token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { Failure } {
+    let path = match token_file_path() {
+        .Some(p) => p,
+        .None => fail Failure { message: "could not determine a config directory (HOME and XDG_CONFIG_HOME are unset); set GITHUB_TOKEN instead" },
+    }
+    let prompt = "GitHub token (hidden; saved to $path with mode 0600): "
+    let raw = try {
+        std.sys.Tty.prompt_no_echo(prompt, 4096)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail Failure { message: "no GitHub token configured and stdin is not an interactive terminal ($kind); set GITHUB_TOKEN, or run ghw in a terminal to enter a token saved to $path" }
+        },
+    }
+    let text = try {
+        raw.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            raw.zeroize()
+            fail Failure { message: "token input was not valid UTF-8" }
+        },
+    }
+    raw.zeroize()
+    let token = text.trim().clone()
+    if token.len() == 0 {
+        fail Failure { message: "empty GitHub token; set GITHUB_TOKEN or run ghw in a terminal to enter one" }
+    }
+    if !valid_token(token) {
+        fail Failure { message: "GitHub token contains whitespace or control characters; paste the token value only" }
+    }
+    save_token_file(path, token)?
+    std.sys.Stdio.eprintln("ghw: saved GitHub token to $path (mode 0600); delete that file to forget it")
+    token
+}
+
+/// Resolves the API config up front: environment token, else saved token file,
+/// else a hidden terminal prompt whose answer is saved securely before returning.
+pub fn resolve_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { Failure } {
+    resolve_config_or_anon(false)?
+}
+
+/// Like [[resolve_config]], but with `allow_anon` and no usable token the
+/// result carries an empty token instead of prompting: public listings
+/// (an explicit `--owner`, or a named repository) work unauthenticated,
+/// subject to GitHub's lower rate limits.
+priv fn resolve_config_or_anon(allow_anon: bool) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { Failure } {
+    match env_or_saved_config() {
+        .Some(cfg) => cfg,
+        .None => if allow_anon {
+            Config { base: env_base(), token: "" }
+        } else {
+            Config { base: env_base(), token: prompt_and_save_token()? }
+        },
+    }
+}
+
+priv fn trimmed_base(cfg: Config) -> str {
+    let base = cfg.base.clone()
+    while base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    base
+}
+
+/// Percent-encodes `s` for use as one URL path segment.
+pub fn seg(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// Percent-encodes each `/`-separated segment of `s`, keeping the slashes.
+pub fn encode_path(s: str) -> str {
+    let parts = s.split("/")
+    let encoded: Vec<str> = [seg(p) for p in parts]
+    std.text.join(encoded, "/")
+}
+
+priv fn with_headers(move req: http.ClientRequest, cfg: Config, accept: str) -> http.ClientRequest fails { Failure } {
+    try {
+        let r = req.with_header("Accept", accept)?
+        let r = r.with_header("X-GitHub-Api-Version", "2022-11-28")?
+        let r = r.with_header("User-Agent", "ghw")?
+        if cfg.token.len() > 0 { r.with_bearer(cfg.token)? } else { r }
+    } catch {
+        e => fail Failure { message: "invalid request header (check GITHUB_TOKEN): $e" },
+    }
+}
+
+/// Extracts GitHub's `message` field from an error body, or returns the body itself.
+pub fn error_message(body: str) -> str {
+    if body.len() == 0 { return "no response body" }
+    try {
+        let c = std.json.Cursor.new(body)
+        c.opt_str("message")? ?? body.clone()
+    } catch {
+        std.json.Bad { .. } => body.clone(),
+    }
+}
+
+priv fn execute_checked(move req: http.ClientRequest) -> (u16, str) needs { http.Client } fails { Failure } {
+    let url = req.url.clone()
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        e => {
+            let desc = http.ClientError.describe(e)
+            fail Failure { message: "request to $url failed: $desc" }
+        },
+    }
+    let status = resp.status
+    let body = try {
+        resp.text()?
+    } catch {
+        e => {
+            let desc = http.ClientError.describe(e)
+            fail Failure { message: "could not read response from $url: $desc" }
+        },
+    }
+    if status < 200 || status > 299 {
+        let msg = short_text(error_message(body), 240)
+        fail Failure { message: "GitHub API $status for $url: $msg" }
+    }
+    (status, body)
+}
+
+priv fn execute_raw(move req: http.ClientRequest) -> (u16, http.ClientHeaders, Vec<u8>) needs { http.Client } fails { Failure } {
+    let url = req.url.clone()
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        e => {
+            let desc = http.ClientError.describe(e)
+            fail Failure { message: "request to $url failed: $desc" }
+        },
+    }
+    (resp.status, resp.headers.clone(), resp.body.clone())
+}
+
+/// A URL with any query string removed, for error messages: log-download
+/// redirect targets are signed URLs whose query carries credentials that
+/// must not reach stderr or CI logs.
+priv fn display_url(url: str) -> str {
+    try {
+        url[0..url.find("?")?].clone()
+    } catch {
+        std.NotFound {} => url.clone(),
+    }
+}
+
+priv fn short_text(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let cut = if text.is_char_boundary(max) { max } else { text.floor_char_boundary(max) }
+    "${text[0..cut]}…".clone()
+}
+
+/// GETs `path` and follows redirects (the log download endpoints answer 302 to a
+/// signed blob URL), dropping the Authorization header on the redirected request:
+/// signed URLs must be fetched unauthenticated or the blob store rejects them.
+priv fn api_get_bytes_follow(cfg: Config, path: str) -> Vec<u8> needs { http.Client } fails { Failure } {
+    let base = trimmed_base(cfg)
+    let start_url: str = "$base$path"
+    loop (url: str = start_url, authenticated: bool = true, hops: u64 = 0) {
+        let req = if authenticated {
+            with_headers(http.ClientRequest.get(url), cfg, "application/vnd.github+json")?
+        } else {
+            try {
+                http.ClientRequest.get(url).with_header("User-Agent", "ghw")?
+            } catch {
+                e => fail Failure { message: "invalid request header for $url: $e" },
+            }
+        }
+        let (status, headers, body) = execute_raw(move req)?
+        let shown_url = display_url(url)
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            match headers.get("Location") {
+                .Some(loc) => {
+                    if loc.len() == 0 {
+                        fail Failure { message: "GitHub API $status for $shown_url: empty redirect Location" }
+                    }
+                    if hops >= 5 {
+                        let shown_loc = display_url(loc)
+                        fail Failure { message: "too many redirects fetching logs for $path (last: $shown_loc)" }
+                    }
+                    continue(loc, false, hops + 1)
+                },
+                .None => fail Failure { message: "GitHub API $status for $shown_url: redirect without a Location header" },
+            }
+        }
+        if status < 200 || status > 299 {
+            let msg = short_text(error_message(std.text.from_utf8_lossy(body.clone())), 240)
+            fail Failure { message: "GitHub API $status for $shown_url: $msg" }
+        }
+        break body
+    }
+}
+
+priv fn api_get(cfg: Config, path: str) -> str needs { http.Client } fails { Failure } {
+    api_get_accept(cfg, path, "application/vnd.github+json")?
+}
+
+priv fn api_get_accept(cfg: Config, path: str, accept: str) -> str needs { http.Client } fails { Failure } {
+    let base = trimmed_base(cfg)
+    let url = "$base$path"
+    let req = with_headers(http.ClientRequest.get(url), cfg, accept)?
+    let (_, body) = execute_checked(move req)?
+    body
+}
+
+priv fn api_post_json(cfg: Config, path: str, body_json: str) -> (u16, str) needs { http.Client } fails { Failure } {
+    let base = trimmed_base(cfg)
+    let url = "$base$path"
+    let req = http.ClientRequest.post(url).with_json_body(body_json)
+    let req = with_headers(move req, cfg, "application/vnd.github+json")?
+    execute_checked(move req)?
+}
+
+priv fn parse_repos_page(el: std.json.Cursor) -> Repo fails { std.json.Bad } {
+    Repo {
+        full_name: el.str_or("full_name", "")?,
+        name: el.str_or("name", "")?,
+        default_branch: (el.opt_str("default_branch")?) ?? "",
+        is_private: el.bool_or("private", false)?,
+        html_url: el.str_or("html_url", "")?,
+        description: el.opt_str("description")?,
+    }
+}
+
+/// Parses a `GET /user/repos` (or `/users/{owner}/repos`) response body.
+pub fn parse_repos_json(body: str) -> Vec<Repo> fails { Failure } {
+    try {
+        let arr = std.json.Cursor.new(body)
+        let out: Vec<Repo> = []
+        while arr.next_elem()? is .Some(el) {
+            out.push(parse_repos_page(el)?)
+        }
+        out
+    } catch {
+        e => fail Failure { message: "could not parse GitHub repos response: $e" },
+    }
+}
+
+/// Parses a `GET /repos/{owner}/{repo}` response body.
+pub fn parse_repo_json(body: str) -> Repo fails { Failure } {
+    try {
+        let c = std.json.Cursor.new(body)
+        parse_repos_page(c)?
+    } catch {
+        e => fail Failure { message: "could not parse GitHub repo response: $e" },
+    }
+}
+
+/// Parses a `GET /repos/{owner}/{repo}/actions/workflows` response body.
+pub fn parse_workflows_json(body: str) -> Vec<Workflow> fails { Failure } {
+    try {
+        let root = std.json.Cursor.new(body)
+        let arr = root.field("workflows")?
+        let out: Vec<Workflow> = []
+        while arr.next_elem()? is .Some(el) {
+            out.push(Workflow {
+                id: el.u64_or("id", 0)?,
+                name: el.str_or("name", "")?,
+                path: el.str_or("path", "")?,
+                state: el.str_or("state", "")?,
+            })
+        }
+        out
+    } catch {
+        e => fail Failure { message: "could not parse GitHub workflows response: $e" },
+    }
+}
+
+/// Splits `owner/repo`, rejecting anything else.
+pub fn parse_repo_slug(s: str) -> (str, str) fails { Failure } {
+    let slug = s.trim()
+    let parts = slug.split("/")
+    if parts.len() != 2 || parts[0].len() == 0 || parts[1].len() == 0 {
+        fail Failure { message: "expected OWNER/REPO, got '$s'" }
+    }
+    (parts[0].clone(), parts[1].clone())
+}
+
+/// Fetches one page (100 repos) of the repository list.
+pub fn fetch_repos_page(cfg: Config, owner: Option<str>, page: u64) -> Vec<Repo> needs { http.Client } fails { Failure } {
+    if (owner is .None) && cfg.token.len() == 0 {
+        fail Failure { message: "no --owner given and no GitHub token configured; set GITHUB_TOKEN or run ghw in a terminal to save a token, or pass --owner OWNER" }
+    }
+    let path = match owner {
+        .Some(o) => {
+            let owner_seg = seg(o)
+            "/users/$owner_seg/repos?per_page=100&page=$page"
+        },
+        .None => "/user/repos?per_page=100&page=$page",
+    }
+    let body = api_get(cfg, path)?
+    parse_repos_json(body)?
+}
+
+/// Lists repositories page by page: the token user's, or `owner`'s when given.
+/// A `limit` of 0 lists every repository; otherwise at most `limit` are returned.
+pub fn fetch_repos(cfg: Config, owner: Option<str>, limit: u64) -> Vec<Repo> needs { http.Client } fails { Failure } {
+    let all: Vec<Repo> = []
+    let page: u64 = 1
+    loop {
+        let page_repos = fetch_repos_page(cfg, owner, page)?
+        let n = page_repos.len()
+        for r in move page_repos {
+            all.push(move r)
+        }
+        if n < 100 { break }
+        if limit > 0 && all.len() >= limit { break }
+        page += 1
+        if page > 1000 { break }
+    }
+    if limit > 0 && all.len() > limit {
+        all.truncate(limit)
+    }
+    all
+}
+
+/// Lists a repository's workflows page by page.
+pub fn fetch_workflows(cfg: Config, owner: str, repo: str) -> Vec<Workflow> needs { http.Client } fails { Failure } {
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let all: Vec<Workflow> = []
+    let page: u64 = 1
+    loop {
+        let path = "/repos/$owner_seg/$repo_seg/actions/workflows?per_page=100&page=$page"
+        let page_workflows = parse_workflows_json(api_get(cfg, path)?)?
+        let n = page_workflows.len()
+        for w in move page_workflows {
+            all.push(move w)
+        }
+        if n < 100 { break }
+        page += 1
+        if page > 1000 { break }
+    }
+    all
+}
+
+/// Parses a `GET /repos/{owner}/{repo}/branches` response body (a bare array).
+pub fn parse_branches_json(body: str) -> Vec<Branch> fails { Failure } {
+    try {
+        let arr = std.json.Cursor.new(body)
+        let out: Vec<Branch> = []
+        while arr.next_elem()? is .Some(el) {
+            out.push(Branch {
+                name: (el.opt_str("name")?) ?? "",
+                protected: el.bool_or("protected", false)?,
+            })
+        }
+        out
+    } catch {
+        e => fail Failure { message: "could not parse GitHub branches response: $e" },
+    }
+}
+
+/// Lists a repository's branches page by page.
+pub fn fetch_branches(cfg: Config, owner: str, repo: str) -> Vec<Branch> needs { http.Client } fails { Failure } {
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let all: Vec<Branch> = []
+    let page: u64 = 1
+    loop {
+        let path = "/repos/$owner_seg/$repo_seg/branches?per_page=100&page=$page"
+        let page_branches = parse_branches_json(api_get(cfg, path)?)?
+        let n = page_branches.len()
+        for b in move page_branches {
+            all.push(move b)
+        }
+        if n < 100 { break }
+        page += 1
+        if page > 1000 { break }
+    }
+    all
+}
+
+priv fn try_fetch_branches(cfg: Config, owner: str, repo: str) -> Result<Vec<Branch>, Failure> needs { http.Client } {
+    try {
+        .Ok(fetch_branches(cfg, owner, repo)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn try_fetch_workflows(cfg: Config, owner: str, repo: str) -> Result<Vec<Workflow>, Failure> needs { http.Client } {
+    try {
+        .Ok(fetch_workflows(cfg, owner, repo)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn fetch_repo_info(cfg: Config, owner: str, repo: str) -> Repo needs { http.Client } fails { Failure } {
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    parse_repo_json(api_get(cfg, "/repos/$owner_seg/$repo_seg")?)?
+}
+
+/// Parses `--input KEY=VALUE` arguments into a map.
+pub fn parse_input_pairs(args: Vec<str>) -> Map<str, str> fails { Failure } {
+    let inputs: Map<str, str> = Map.new()
+    for arg in args {
+        let at = try {
+            arg.find("=")?
+        } catch {
+            e => fail Failure { message: "--input '$arg' is not KEY=VALUE" },
+        }
+        let key = arg[0..at].trim()
+        if key.len() == 0 {
+            fail Failure { message: "--input '$arg' has an empty key" }
+        }
+        let value: str = arg[at + 1..].trim().clone()
+        inputs.insert(key.clone(), value)
+    }
+    inputs
+}
+
+/// Encodes a workflow-dispatch request body.
+pub fn dispatch_body_json(git_ref: str, move inputs: Map<str, str>) -> str {
+    let body = DispatchBody { git_ref: git_ref.clone(), inputs: move inputs }
+    std.json.encode(body)
+}
+
+priv fn normalize_workflow_arg(workflow: str) -> str {
+    let prefix = ".github/workflows/"
+    if workflow.starts_with(prefix) {
+        workflow[prefix.len()..].clone()
+    } else {
+        workflow.clone()
+    }
+}
+
+priv fn resolve_ref(cfg: Config, owner: str, repo: str, git_ref: Option<str>) -> str needs { http.Client } fails { Failure } {
+    match git_ref {
+        .Some(r) => r.clone(),
+        .None => {
+            let info = fetch_repo_info(cfg, owner, repo)?
+            if info.default_branch.len() == 0 {
+                fail Failure { message: "could not determine the default branch of $owner/$repo; pass --ref REF" }
+            }
+            info.default_branch.clone()
+        },
+    }
+}
+
+priv fn dispatch_run_message(body: str) -> Option<str> fails { std.json.Bad } {
+    if body.len() == 0 { return .None }
+    let c = std.json.Cursor.new(body)
+    let run_id = (c.opt_u64("workflow_run_id")?) ?? 0
+    let run_url = (c.opt_str("run_url")?) ?? ""
+    let html_url = (c.opt_str("html_url")?) ?? ""
+    if run_id == 0 {
+        .None
+    } else if html_url.len() > 0 {
+        .Some("run $run_id: $html_url")
+    } else if run_url.len() > 0 {
+        .Some("run $run_id: $run_url")
+    } else {
+        .Some("run $run_id")
+    }
+}
+
+/// Builds the dispatch request and, unless `dry_run`, sends it. Returns a report line.
+pub fn trigger_workflow(cfg: Config, owner: str, repo: str, workflow: str, git_ref: Option<str>, move inputs: Map<str, str>, dry_run: bool) -> str needs { http.Client } fails { Failure } {
+    let resolved_ref = resolve_ref(cfg, owner, repo, git_ref)?
+    let workflow_id = normalize_workflow_arg(workflow)
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let workflow_seg = seg(workflow_id)
+    let path = "/repos/$owner_seg/$repo_seg/actions/workflows/$workflow_seg/dispatches"
+    let body_json = dispatch_body_json(resolved_ref, move inputs)
+    if dry_run {
+        let base = trimmed_base(cfg)
+        return "POST $base$path\n$body_json".clone()
+    }
+    let (status, resp_body) = api_post_json(cfg, path, body_json)?
+    let detail = try {
+        dispatch_run_message(resp_body)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match detail {
+        .Some(d) => "triggered $workflow_id in $owner/$repo at $resolved_ref ($d)",
+        .None => "triggered $workflow_id in $owner/$repo at $resolved_ref (status $status)",
+    }
+}
+
+priv fn workflow_file_for(cfg: Config, owner: str, repo: str, workflow: str) -> str needs { http.Client } fails { Failure } {
+    let file = normalize_workflow_arg(workflow)
+    if file.ends_with(".yml") || file.ends_with(".yaml") {
+        return file
+    }
+    let workflows = fetch_workflows(cfg, owner, repo)?
+    for w in workflows {
+        let id_text = "${w.id}"
+        if id_text == file || w.name == file {
+            return normalize_workflow_arg(w.path)
+        }
+    }
+    fail Failure { message: "workflow '$workflow' not found in $owner/$repo; use an id or file name from `ghw workflows $owner/$repo`" }
+}
+
+priv fn fetch_workflow_raw(cfg: Config, owner: str, repo: str, workflow: str) -> str needs { http.Client } fails { Failure } {
+    let file = workflow_file_for(cfg, owner, repo, workflow)?
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let contents = encode_path(".github/workflows/$file")
+    api_get_accept(cfg, "/repos/$owner_seg/$repo_seg/contents/$contents", "application/vnd.github.raw+json")?
+}
+
+/// Cuts a trailing YAML comment (` #…`) outside quotes, so lines like
+/// `workflow_dispatch: # manual trigger` still match their key.
+priv fn strip_yaml_comment(text: str) -> str {
+    let bytes: [u8] = text
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        let prev: u8 = if i == 0 { 0 } else { bytes[i - 1] }
+        let opens = i == 0 || prev == 32 || prev == 9 || prev == 58 || prev == 91 || prev == 44 || prev == 45
+        if b == 39 && !in_double {
+            if in_single {
+                in_single = false
+            } else if opens {
+                in_single = true
+            }
+        } else if b == 34 && !in_single {
+            if in_double {
+                if prev != 92 { in_double = false }
+            } else if opens {
+                in_double = true
+            }
+        } else if b == 35 && !in_single && !in_double && (i == 0 || bytes[i - 1] == 32 || bytes[i - 1] == 9) {
+            return text[0..i].trim().clone()
+        }
+        i += 1
+    }
+    text.clone()
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() {
+        let b: u8 = s.byte(n)
+        if b != ' ' { break }
+        n += 1
+    }
+    n
+}
+
+priv fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("'") && t.ends_with("'")) || (t.starts_with("\"") && t.ends_with("\""))) {
+        return t[1..t.len() - 1].clone()
+    }
+    t.clone()
+}
+
+priv fn value_after_key(trimmed: str, key: str) -> str {
+    unquote(trimmed[key.len() + 1..])
+}
+
+/// Parses the `on.workflow_dispatch.inputs` block of a workflow file.
+///
+/// This is a deliberately small indentation-based scan, not a YAML parser:
+/// it understands the usual block form, quoted scalars, and `options:` lists.
+/// A file with no `workflow_dispatch` trigger (or no inputs block) parses to
+/// an empty list rather than failing: whether GitHub accepts a dispatch for
+/// such a workflow is for the API to decide, and callers (the trigger form,
+/// the inputs view) should not treat it as a fetch error.
+pub fn parse_workflow_inputs(text: str) -> Vec<WorkflowInput> {
+    let lines = text.lines()
+    let out: Vec<WorkflowInput> = []
+    let seen_dispatch = false
+    let dispatch_indent: u64 = 0
+    let in_inputs = false
+    let inputs_indent: u64 = 0
+    let input_indent: u64 = 0
+    let cur_name: str = ""
+    let cur_description: str = ""
+    let cur_required = false
+    let cur_default: str = ""
+    let cur_type: str = "string"
+    let cur_options: Vec<str> = []
+    let in_options = false
+    for line in lines {
+        let trimmed_full = strip_yaml_comment(line.trim())
+        if trimmed_full.len() == 0 || trimmed_full.starts_with("#") { continue }
+        let indent = leading_spaces(line)
+        if !in_inputs {
+            if trimmed_full == "workflow_dispatch:" || trimmed_full == "\"workflow_dispatch\":" || trimmed_full == "'workflow_dispatch':" || trimmed_full == "\"on\": workflow_dispatch" || trimmed_full == "'on': workflow_dispatch" || trimmed_full == "on: workflow_dispatch" {
+                seen_dispatch = true
+                dispatch_indent = indent
+                continue
+            }
+            if seen_dispatch && trimmed_full == "inputs:" && indent > dispatch_indent {
+                in_inputs = true
+                inputs_indent = indent
+                continue
+            }
+            if seen_dispatch && indent <= dispatch_indent {
+                seen_dispatch = false
+            }
+            continue
+        }
+        if indent <= inputs_indent { break }
+        if input_indent == 0 {
+            input_indent = indent
+        }
+        if indent == input_indent && trimmed_full.ends_with(":") && !trimmed_full.starts_with("-") {
+            if cur_name.len() > 0 {
+                out.push(WorkflowInput { name: cur_name.clone(), description: cur_description.clone(), required: cur_required, default_value: cur_default.clone(), input_type: cur_type.clone(), options: cur_options.clone() })
+            }
+            cur_name = unquote(trimmed_full[0..trimmed_full.len() - 1])
+            cur_description = ""
+            cur_required = false
+            cur_default = ""
+            cur_type = "string"
+            cur_options = []
+            in_options = false
+            continue
+        }
+        if cur_name.len() == 0 { continue }
+        if in_options && trimmed_full.starts_with("- ") {
+            cur_options.push(unquote(trimmed_full[2..]))
+            continue
+        }
+        if trimmed_full.starts_with("options:") {
+            in_options = true
+            let inline = value_after_key(trimmed_full, "options")
+            if inline.starts_with("[") {
+                let inner = inline[1..]
+                let inner = if inner.ends_with("]") { inner[0..inner.len() - 1].clone() } else { inner.clone() }
+                for item in inner.split(",") {
+                    let cleaned = unquote(item)
+                    if cleaned.len() > 0 {
+                        cur_options.push(cleaned)
+                    }
+                }
+                in_options = false
+            }
+        } else if trimmed_full.starts_with("description:") {
+            cur_description = value_after_key(trimmed_full, "description")
+            in_options = false
+        } else if trimmed_full.starts_with("required:") {
+            let req_value = value_after_key(trimmed_full, "required")
+            cur_required = req_value == "true" || req_value == "True" || req_value == "TRUE"
+            in_options = false
+        } else if trimmed_full.starts_with("default:") {
+            cur_default = value_after_key(trimmed_full, "default")
+            in_options = false
+        } else if trimmed_full.starts_with("type:") {
+            cur_type = value_after_key(trimmed_full, "type")
+            in_options = false
+        }
+    }
+    if cur_name.len() > 0 {
+        out.push(WorkflowInput { name: cur_name.clone(), description: cur_description.clone(), required: cur_required, default_value: cur_default.clone(), input_type: cur_type.clone(), options: cur_options.clone() })
+    }
+    out
+}
+
+/// Fetches a workflow file and parses the inputs it accepts.
+pub fn fetch_workflow_inputs(cfg: Config, owner: str, repo: str, workflow: str) -> Vec<WorkflowInput> needs { http.Client } fails { Failure } {
+    let raw = fetch_workflow_raw(cfg, owner, repo, workflow)?
+    parse_workflow_inputs(raw)
+}
+
+priv fn parse_run(el: std.json.Cursor) -> Result<Run, std.json.Bad> {
+    try {
+        .Ok(Run {
+            id: el.u64_or("id", 0)?,
+            name: (el.opt_str("name")?) ?? "",
+            workflow_id: el.u64_or("workflow_id", 0)?,
+            status: (el.opt_str("status")?) ?? "",
+            conclusion: (el.opt_str("conclusion")?) ?? "",
+            head_branch: (el.opt_str("head_branch")?) ?? "",
+            head_sha: (el.opt_str("head_sha")?) ?? "",
+            event: (el.opt_str("event")?) ?? "",
+            html_url: (el.opt_str("html_url")?) ?? "",
+            created_at: (el.opt_str("created_at")?) ?? "",
+            run_number: el.u64_or("run_number", 0)?,
+        })
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Parses a `GET /repos/{owner}/{repo}/actions/runs` response body.
+pub fn parse_runs_json(body: str) -> Vec<Run> fails { Failure } {
+    try {
+        let root = std.json.Cursor.new(body)
+        let arr = root.field("workflow_runs")?
+        let out: Vec<Run> = []
+        while arr.next_elem()? is .Some(el) {
+            out.push(parse_run(el)?)
+        }
+        out
+    } catch {
+        e => fail Failure { message: "could not parse GitHub runs response: $e" },
+    }
+}
+
+priv fn parse_step(el: std.json.Cursor) -> Result<Step, std.json.Bad> {
+    try {
+        .Ok(Step {
+            number: el.u64_or("number", 0)?,
+            name: (el.opt_str("name")?) ?? "",
+            status: (el.opt_str("status")?) ?? "",
+            conclusion: (el.opt_str("conclusion")?) ?? "",
+            started_at: (el.opt_str("started_at")?) ?? "",
+            completed_at: (el.opt_str("completed_at")?) ?? "",
+        })
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn parse_job(el: std.json.Cursor) -> Result<Job, std.json.Bad> {
+    try {
+        let steps: Vec<Step> = []
+        let steps_field = el.opt_field("steps")?
+        if steps_field is .Some(field) {
+            let arr = field
+            while arr.next_elem()? is .Some(sel) {
+                steps.push(parse_step(sel)?)
+            }
+        }
+        .Ok(Job {
+            id: el.u64_or("id", 0)?,
+            run_id: el.u64_or("run_id", 0)?,
+            name: (el.opt_str("name")?) ?? "",
+            status: (el.opt_str("status")?) ?? "",
+            conclusion: (el.opt_str("conclusion")?) ?? "",
+            html_url: (el.opt_str("html_url")?) ?? "",
+            steps,
+            repo_full_name: "",
+        })
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Parses a `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` response body.
+pub fn parse_jobs_json(body: str) -> Vec<Job> fails { Failure } {
+    try {
+        let root = std.json.Cursor.new(body)
+        let arr = root.field("jobs")?
+        let out: Vec<Job> = []
+        while arr.next_elem()? is .Some(el) {
+            out.push(parse_job(el)?)
+        }
+        out
+    } catch {
+        e => fail Failure { message: "could not parse GitHub jobs response: $e" },
+    }
+}
+
+/// Lists runs of a repository, newest first. With `active_only`, only queued or
+/// in-progress runs from the newest page are returned (an active run is by
+/// definition among the newest, and scanning the whole history would be slow);
+/// otherwise up to 100 pages (10,000 runs) are returned.
+pub fn fetch_workflow_runs(cfg: Config, owner: str, repo: str, active_only: bool) -> Vec<Run> needs { http.Client } fails { Failure } {
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let all: Vec<Run> = []
+    let page: u64 = 1
+    loop {
+        let path = "/repos/$owner_seg/$repo_seg/actions/runs?per_page=100&page=$page"
+        let page_runs = parse_runs_json(api_get(cfg, path)?)?
+        let n = page_runs.len()
+        for run in move page_runs {
+            if !active_only || run_is_active(run.status) {
+                all.push(move run)
+            }
+        }
+        if active_only { break }
+        if n < 100 { break }
+        page += 1
+        if page > 100 { break }
+    }
+    all
+}
+
+priv fn try_fetch_workflow_runs(cfg: Config, owner: str, repo: str, active_only: bool) -> Result<Vec<Run>, Failure> needs { http.Client } {
+    try {
+        .Ok(fetch_workflow_runs(cfg, owner, repo, active_only)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Lists every job (with steps) of one run, page by page. Each job is
+/// stamped with `repo_full_name` so jobs from many repos can be merged
+/// without losing which repository a job (and its logs) belongs to.
+pub fn fetch_run_jobs(cfg: Config, owner: str, repo: str, run_id: u64) -> Vec<Job> needs { http.Client } fails { Failure } {
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let full_name = "$owner/$repo"
+    let all: Vec<Job> = []
+    let page: u64 = 1
+    loop {
+        let path = "/repos/$owner_seg/$repo_seg/actions/runs/$run_id/jobs?per_page=100&page=$page"
+        let page_jobs = parse_jobs_json(api_get(cfg, path)?)?
+        let n = page_jobs.len()
+        for job in move page_jobs {
+            job.repo_full_name = full_name.clone()
+            all.push(move job)
+        }
+        if n < 100 { break }
+        page += 1
+        if page > 100 { break }
+    }
+    all
+}
+
+priv fn try_fetch_run_jobs(cfg: Config, owner: str, repo: str, run_id: u64) -> Result<Vec<Job>, Failure> needs { http.Client } {
+    try {
+        .Ok(fetch_run_jobs(cfg, owner, repo, run_id)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Lists every queued or in-progress job of one repository: the jobs of its
+/// active runs, keeping only jobs that have not completed yet.
+pub fn fetch_repo_running_jobs(cfg: Config, owner: str, repo: str) -> Vec<Job> needs { http.Client } fails { Failure } {
+    let runs = fetch_workflow_runs(cfg, owner, repo, true)?
+    let out: Vec<Job> = []
+    for run in runs {
+        let jobs = fetch_run_jobs(cfg, owner, repo, run.id)?
+        for job in move jobs {
+            if job_is_active(job.status) {
+                out.push(move job)
+            }
+        }
+    }
+    out
+}
+
+priv fn try_fetch_repo_running_jobs(cfg: Config, owner: str, repo: str) -> Result<Vec<Job>, Failure> needs { http.Client } {
+    try {
+        .Ok(fetch_repo_running_jobs(cfg, owner, repo)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Strips a leading UTF-8 BOM and an RFC 3339 timestamp prefix (`2026-01-01T00:00:00.0000000Z `)
+/// from each log line, matching how the GitHub web UI presents step output.
+pub fn clean_log_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let bytes: [u8] = line
+        let start: u64 = 0
+        if bytes.len() >= 3 && bytes[0] == 239 {
+            if bytes[1] == 187 && bytes[2] == 191 {
+                start = 3
+            }
+        }
+        let body: str = line[start..].clone()
+        let b: [u8] = body
+        let cleaned = try {
+            let at = body.find(" ")?
+            let stamp_len = at
+            let is_stamp = if stamp_len < 19 {
+                false
+            } else {
+                b[stamp_len - 1] == 90 && b[4] == 45 && body.contains("T")
+            }
+            if is_stamp {
+                body[at + 1..].clone()
+            } else {
+                body.clone()
+            }
+        } catch {
+            std.NotFound {} => body.clone(),
+        }
+        out.push(cleaned)
+    }
+    out
+}
+
+/// Downloads one step's log text.
+///
+/// GitHub publishes a step log only once the step has finished: for a step that
+/// is still running (or pending) the endpoint answers 404, and it answers 302 to
+/// a signed blob URL when the log exists — hence the redirect following with the
+/// Authorization header dropped (see `api_get_bytes_follow`).
+pub fn fetch_step_logs(cfg: Config, owner: str, repo: str, job_id: u64, step_number: u64) -> str needs { http.Client } fails { Failure } {
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let path = "/repos/$owner_seg/$repo_seg/actions/jobs/$job_id/steps/$step_number/logs"
+    let bytes = try {
+        api_get_bytes_follow(cfg, path)?
+    } catch {
+        Failure { message } => {
+            if message.starts_with("GitHub API 404 for ") {
+                fail Failure { message: "logs are not available for step $step_number of job $job_id yet (GitHub returned 404): GitHub only publishes a step's log after the step completes; if the step has completed, its log may have expired" }
+            }
+            fail Failure { message }
+        },
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn try_fetch_step_logs(cfg: Config, owner: str, repo: str, job_id: u64, step_number: u64) -> Result<str, Failure> needs { http.Client } {
+    try {
+        .Ok(fetch_step_logs(cfg, owner, repo, job_id, step_number)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Fetches the workflows of many repositories concurrently, preserving order.
+/// Sixteen workers fan out instead of one round trip per repo serially; the
+/// fetches are I/O-bound (a TLS handshake each), so the bound is well above
+/// the CPU pool width `par_map` would use. Per-repo failures stay per-repo:
+/// the outer `all_n` result always succeeds, wrapping each inner result.
+priv fn fetch_all_workflows(cfg: Config, repos: Vec<Repo>) -> Vec<Result<Vec<Workflow>, Failure>> needs { http.Client, std.tasks.Tasks } {
+    let counted = std.tasks.all_n(repos.len(), 16) { i =>
+        Result.Ok<Result<Vec<Workflow>, Failure>, Failure>(try_fetch_workflows(cfg, owner_name_of(repos[i].full_name), repos[i].name))
+    }
+    match counted {
+        .Ok(results) => results,
+        .Err(e) => {
+            let out: Vec<Result<Vec<Workflow>, Failure>> = []
+            for _repo in repos {
+                out.push(Result.Err(e.clone()))
+            }
+            out
+        },
+    }
+}
+
+/// Fetches the running jobs of many repositories concurrently, preserving
+/// order (see `fetch_all_workflows` for the fan-out rationale and the
+/// per-repo failure shape).
+priv fn fetch_account_running_jobs(cfg: Config, repos: Vec<Repo>) -> Vec<Result<Vec<Job>, Failure>> needs { http.Client, std.tasks.Tasks } {
+    let counted = std.tasks.all_n(repos.len(), 16) { i =>
+        Result.Ok<Result<Vec<Job>, Failure>, Failure>(try_fetch_repo_running_jobs(cfg, owner_name_of(repos[i].full_name), repos[i].name))
+    }
+    match counted {
+        .Ok(results) => results,
+        .Err(e) => {
+            let out: Vec<Result<Vec<Job>, Failure>> = []
+            for _repo in repos {
+                out.push(Result.Err(e.clone()))
+            }
+            out
+        },
+    }
+}
+
+priv fn repo_line(repo: Repo) -> str {
+    let vis = if repo.is_private { "private" } else { "public" }
+    let line = "${repo.full_name} [$vis]"
+    if repo.default_branch.len() > 0 {
+        line.push(" default: ${repo.default_branch}")
+    }
+    match repo.description {
+        .Some(d) => {
+            if d.len() > 0 {
+                line.push("\n    $d")
+            }
+            line
+        },
+        .None => line,
+    }
+}
+
+priv fn workflow_line(prefix: str, w: Workflow) -> str {
+    "$prefix${w.id} ${w.path} \"${w.name}\" [${w.state}]"
+}
+
+priv fn print_workflows(prefix: str, workflows: Vec<Workflow>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if workflows.len() == 0 {
+        std.sys.Stdio.write_out("${prefix}(no workflows)\n")?
+        return
+    }
+    for w in workflows {
+        let line = workflow_line(prefix, w)
+        std.sys.Stdio.write_out("$line\n")?
+    }
+}
+
+priv fn run(cmd: Command, cfg: Config) -> () needs { http.Client, std.tasks.Tasks, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    match cmd {
+        Command.All { owner, limit } => {
+            let repos = fetch_repos(cfg, owner, limit)?
+            let all_workflows = fetch_all_workflows(cfg, repos)
+            let failed: u64 = 0
+            let first_failed = ""
+            for i in 0..repos.len() {
+                let repo = repos[i].clone()
+                let line = repo_line(repo)
+                std.sys.Stdio.write_out("$line\n")?
+                match all_workflows[i].clone() {
+                    .Ok(workflows) => print_workflows("    ", workflows)?,
+                    .Err(e) => {
+                        failed += 1
+                        if first_failed.len() == 0 { first_failed = "${repo.full_name}: ${e.message}" }
+                    },
+                }
+            }
+            if failed == 1 {
+                std.sys.Stdio.eprintln("ghw: workflows unavailable for 1 repo ($first_failed)")
+            } else if failed > 1 {
+                std.sys.Stdio.eprintln("ghw: workflows unavailable for $failed repos (first: $first_failed)")
+            }
+        },
+        Command.Repos { owner, limit } => {
+            let repos = fetch_repos(cfg, owner, limit)?
+            for repo in repos {
+                let line = repo_line(repo)
+                std.sys.Stdio.write_out("$line\n")?
+            }
+        },
+        Command.Workflows { repo } => {
+            let (owner, name) = parse_repo_slug(repo)?
+            let workflows = fetch_workflows(cfg, owner, name)?
+            std.sys.Stdio.write_out("$owner/$name workflows:\n")?
+            print_workflows("  ", workflows)?
+        },
+        Command.Inputs { repo, workflow } => {
+            let (owner, name) = parse_repo_slug(repo)?
+            let inputs = fetch_workflow_inputs(cfg, owner, name, workflow)?
+            if inputs.len() == 0 {
+                std.sys.Stdio.write_out("$owner/$name $workflow: (no workflow_dispatch inputs)\n")?
+            } else {
+                std.sys.Stdio.write_out("$owner/$name $workflow inputs:\n")?
+                for input in inputs {
+                    let req_text = if input.required { "required" } else { "optional" }
+                    let def_text = if input.default_value.len() > 0 { " default=${input.default_value}" } else { "" }
+                    let desc_text = if input.description.len() > 0 { " ${input.description}" } else { "" }
+                    std.sys.Stdio.write_out("  ${input.name} (${input.input_type}, $req_text$def_text)$desc_text\n")?
+                    if input.options.len() > 0 {
+                        let opts = std.text.join(input.options, ", ")
+                        std.sys.Stdio.write_out("    options: $opts\n")?
+                    }
+                }
+            }
+        },
+        Command.Tui { .. } => {},
+        Command.Trigger { git_ref, inputs, dry_run, repo, workflow } => {
+            let (owner, name) = parse_repo_slug(repo)?
+            let pairs = parse_input_pairs(inputs)?
+            let message = trigger_workflow(cfg, owner, name, workflow, git_ref, move pairs, dry_run)?
+            std.sys.Stdio.write_out("$message\n")?
+        },
+        Command.Runs { all, repo } => {
+            let (owner, name) = parse_repo_slug(repo)?
+            let runs = fetch_workflow_runs(cfg, owner, name, !all)?
+            if runs.len() == 0 {
+                std.sys.Stdio.write_out("$owner/$name: (no ${if all { "runs" } else { "queued or in-progress runs" }})\n")?
+            } else {
+                for run in runs {
+                    let concl = if run.conclusion.len() > 0 { " ${run.conclusion}" } else { "" }
+                    let sha = if run.head_sha.len() >= 7 {
+                        let cut = if run.head_sha.is_char_boundary(7) { 7 } else { run.head_sha.floor_char_boundary(7) }
+                        run.head_sha[0..cut].clone()
+                    } else { run.head_sha.clone() }
+                    std.sys.Stdio.write_out("${run.id} ${run.name} [${run.status}$concl] ${run.head_branch}@$sha ${run.event} ${run.created_at} ${run.html_url}\n")?
+                }
+            }
+        },
+        Command.Running { owner, limit } => {
+            let repos = fetch_repos(cfg, owner, limit)?
+            if repos.len() == 0 {
+                std.sys.Stdio.write_out("(no repositories)\n")?
+            }
+            let all_jobs = fetch_account_running_jobs(cfg, repos)
+            let failed: u64 = 0
+            let first_failed = ""
+            for i in 0..repos.len() {
+                let repo = repos[i].clone()
+                match all_jobs[i].clone() {
+                    .Ok(jobs) => {
+                        if jobs.len() == 0 {
+                            std.sys.Stdio.write_out("${repo.full_name}: (no running jobs)\n")?
+                        } else {
+                            std.sys.Stdio.write_out("${repo.full_name}:\n")?
+                            for job in jobs {
+                                let concl = if job.conclusion.len() > 0 { " ${job.conclusion}" } else { "" }
+                                std.sys.Stdio.write_out("  ${job.id} ${job.name} [${job.status}$concl] (run ${job.run_id})\n")?
+                                for step in job.steps {
+                                    let sconcl = if step.conclusion.len() > 0 { " ${step.conclusion}" } else { "" }
+                                    std.sys.Stdio.write_out("    ${step.number} ${step.name} [${step.status}$sconcl]\n")?
+                                }
+                            }
+                        }
+                    },
+                    .Err(e) => {
+                        failed += 1
+                        if first_failed.len() == 0 { first_failed = "${repo.full_name}: ${e.message}" }
+                    },
+                }
+            }
+            if failed == 1 {
+                std.sys.Stdio.eprintln("ghw: running jobs unavailable for 1 repo ($first_failed)")
+            } else if failed > 1 {
+                std.sys.Stdio.eprintln("ghw: running jobs unavailable for $failed repos (first: $first_failed)")
+            }
+        },
+        Command.Jobs { repo, run_id } => {
+            let (owner, name) = parse_repo_slug(repo)?
+            let jobs = fetch_run_jobs(cfg, owner, name, run_id)?
+            if jobs.len() == 0 {
+                std.sys.Stdio.write_out("$owner/$name run $run_id: (no jobs yet)\n")?
+            }
+            for job in jobs {
+                let concl = if job.conclusion.len() > 0 { " ${job.conclusion}" } else { "" }
+                std.sys.Stdio.write_out("${job.id} ${job.name} [${job.status}$concl]\n")?
+                for step in job.steps {
+                    let sconcl = if step.conclusion.len() > 0 { " ${step.conclusion}" } else { "" }
+                    std.sys.Stdio.write_out("    ${step.number} ${step.name} [${step.status}$sconcl]\n")?
+                }
+            }
+        },
+        Command.Logs { job: only_job, step: only_step, repo, run_id } => {
+            let (owner, name) = parse_repo_slug(repo)?
+            let jobs = fetch_run_jobs(cfg, owner, name, run_id)?
+            if jobs.len() == 0 {
+                std.sys.Stdio.write_out("$owner/$name run $run_id: (no jobs yet)\n")?
+            }
+            let job_seen = false
+            let step_seen = false
+            for job in jobs {
+                if only_job is .Some(want) && job.id != want { continue }
+                job_seen = true
+                let concl = if job.conclusion.len() > 0 { " ${job.conclusion}" } else { "" }
+                std.sys.Stdio.write_out("== job ${job.id} ${job.name} [${job.status}$concl]\n")?
+                for step in job.steps.clone() {
+                    if only_step is .Some(want_n) && step.number != want_n { continue }
+                    step_seen = true
+                    if step.status != "completed" {
+                        std.sys.Stdio.write_out("--- step ${step.number} ${step.name}: logs not available until the step completes\n")?
+                        continue
+                    }
+                    match try_fetch_step_logs(cfg, owner, name, job.id, step.number) {
+                        .Ok(text) => {
+                            std.sys.Stdio.write_out("--- step ${step.number} ${step.name}\n")?
+                            for line in clean_log_lines(text) {
+                                std.sys.Stdio.write_out("$line\n")?
+                            }
+                        },
+                        .Err(e) => std.sys.Stdio.write_out("    (step ${step.number} logs unavailable: ${e.message})\n")?,
+                    }
+                }
+            }
+            match only_job {
+                .Some(want) => {
+                    if !job_seen { fail Failure { message: "job $want not found in run $run_id of $owner/$name" } }
+                },
+                .None => (),
+            }
+            match only_step {
+                .Some(want_n) => {
+                    if !step_seen { fail Failure { message: "step $want_n not found in run $run_id of $owner/$name" } }
+                },
+                .None => (),
+            }
+        },
+    }
+}
+
+priv fn owner_name_of(full_name: str) -> str {
+    let at = try {
+        full_name.find("/")?
+    } catch {
+        std.NotFound {} => return full_name.clone(),
+    }
+    full_name[0..at].clone()
+}
+
+/// The program entry: parse argv, resolve the GitHub token up front (env, saved
+/// file, or hidden prompt), then run the subcommand. Commands that name a
+/// public owner or repository proceed anonymously when no token is configured
+/// instead of prompting; the `tui` subcommand is dispatched here so it can
+/// provide its own host layers.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    try {
+        let cmd: Command = if std.os.args().len() == 0 {
+            Command.All { owner: .None, limit: 0 }
+        } else {
+            parse_cli(std.os.args())?
+        }
+        let allow_anon = match cmd {
+            .Trigger { .. } => false,
+            .All { owner: .None, .. } => false,
+            .Repos { owner: .None, .. } => false,
+            .Running { owner: .None, .. } => false,
+            .Tui { owner: .None, .. } => false,
+            _ => true,
+        }
+        let cfg = resolve_config_or_anon(allow_anon)?
+        match cmd {
+            .Tui { owner, limit } => {
+                provide { http.Client.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+                    tui_main(move cfg, owner, limit)
+                }
+            },
+            _ => {
+                provide { http.Client.Host } {
+                    run(cmd, cfg)?
+                }
+                0
+            },
+        }
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("ghw: $message")
+            1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ghw: I/O error")
+            1
+        },
+        u => cli.report(move u),
+    }
+}
+
+test "parses a repo slug" {
+    let (owner, name) = parse_repo_slug("anomalyco/blood")?
+    assert owner == "anomalyco" && name == "blood"
+    assert (try parse_repo_slug("blood")).is_err()
+    assert (try parse_repo_slug("a/b/c")).is_err()
+    assert (try parse_repo_slug("/repo")).is_err()
+}
+
+test "resolves the token file path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let path = token_file_path() ?? ""
+        assert path == "/home/tester/.config/ghw/token"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert (token_file_path() ?? "") == "/xdg/ghw/token"
+        std.sys.Env.Test.set("GHW_TOKEN_FILE", "/custom/tok")
+        assert (token_file_path() ?? "") == "/custom/tok"
+    }
+}
+
+test "saved token round-trips and env token wins" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("GHW_TOKEN_FILE", "/cfg/ghw/token")
+        save_token_file("/cfg/ghw/token", "ghp_saved123")?
+        assert saved_token() == .Some("ghp_saved123")
+        let cfg1 = env_or_saved_config() ?? Config { base: "", token: "" }
+        assert cfg1.token == "ghp_saved123"
+        std.sys.Env.Test.set("GITHUB_TOKEN", "env-token")
+        let cfg2 = env_or_saved_config() ?? Config { base: "", token: "" }
+        assert cfg2.token == "env-token"
+        save_token_file("/cfg/ghw/token", "bad token")?
+        assert saved_token() is .None
+    }
+}
+
+test "whitespace env token falls back and anon config needs no prompt" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "   ")
+        std.sys.Env.Test.set("GH_TOKEN", "gh-token")
+        assert env_token() == .Some("gh-token")
+        std.sys.Env.Test.set("GH_TOKEN", "also bad")
+        assert env_token() is .None
+        let cfg = resolve_config_or_anon(true)?
+        assert cfg.token == "" && cfg.base == "https://api.github.com"
+        assert trimmed_base(Config { base: "https://api.github.com///", token: "" }) == "https://api.github.com"
+        assert trimmed_base(Config { base: "https://api.github.com", token: "" }) == "https://api.github.com"
+    }
+}
+
+test "validates token characters" {
+    assert valid_token("ghp_abc123-XYZ")
+    assert !valid_token("")
+    assert !valid_token("   ")
+    assert !valid_token("has space")
+    assert !valid_token("tab\ttoken")
+}
+
+test "parses --input pairs" {
+    let inputs = parse_input_pairs(["env=prod", "tag=v1=2", "empty=", " region = eu "])?
+    assert inputs.get("env")? == "prod"
+    assert inputs.get("tag")? == "v1=2"
+    assert inputs.get("empty")? == ""
+    assert inputs.get("region")? == "eu"
+    assert (try parse_input_pairs(["noequals"])).is_err()
+    assert (try parse_input_pairs(["=x"])).is_err()
+}
+
+test "encodes a dispatch body" {
+    assert dispatch_body_json("main", Map.new()) == "{\"ref\":\"main\"}"
+    let inputs: Map<str, str> = Map.new()
+    inputs.insert("env", "prod")
+    let body = dispatch_body_json("topic\"x", move inputs)
+    assert body.contains("\"ref\":\"topic\\\"x\"")
+    assert body.contains("\"inputs\":{\"env\":\"prod\"}")
+}
+
+test "parses repos json with nulls and many fields" {
+    let body = "[{\"id\":1,\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"html_url\":\"https://github.com/anomalyco/blood\",\"description\":null,\"default_branch\":\"main\",\"owner\":{\"login\":\"anomalyco\"}},{\"name\":\"secret\",\"full_name\":\"me/secret\",\"private\":true,\"description\":\"hidden\",\"default_branch\":null}]"
+    let repos = parse_repos_json(body)?
+    assert repos.len() == 2
+    assert repos[0].full_name == "anomalyco/blood" && repos[0].default_branch == "main" && !repos[0].is_private
+    assert repos[0].description is .None
+    assert repos[1].is_private && repos[1].default_branch.len() == 0
+    assert repos[1].description == .Some("hidden")
+}
+
+test "parses workflows json" {
+    let body = "{\"total_count\":1,\"workflows\":[{\"id\":42,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\",\"bogus\":{\"x\":[1,2]}}]}"
+    let workflows = parse_workflows_json(body)?
+    assert workflows.len() == 1
+    assert workflows[0].id == 42 && workflows[0].path == ".github/workflows/ci.yml" && workflows[0].state == "active"
+}
+
+test "extracts an api error message" {
+    assert error_message("{\"message\":\"Not Found\"}") == "Not Found"
+    assert error_message("") == "no response body"
+    assert error_message("oops") == "oops"
+}
+
+test "parses workflow_dispatch inputs from yaml" {
+    let text = """
+name: CI
+on:
+  workflow_dispatch:
+    inputs:
+      logLevel:
+        description: 'Log level'
+        required: true
+        default: warning
+        type: choice
+        options:
+          - info
+          - warning
+      tags:
+        description: Test scenario tags
+        required: false
+        type: string
+jobs:
+  print-tag:
+    runs-on: ubuntu-latest
+"""
+    let inputs = parse_workflow_inputs(text)
+    assert inputs.len() == 2
+    assert inputs[0].name == "logLevel" && inputs[0].required && inputs[0].default_value == "warning" && inputs[0].input_type == "choice"
+    assert inputs[0].options.len() == 2 && inputs[0].options[1] == "warning"
+    assert inputs[1].name == "tags" && !inputs[1].required && inputs[1].description == "Test scenario tags"
+    let no_inputs = parse_workflow_inputs("on:\n  push:\n    branches: [dev]\n  workflow_dispatch:\n\npermissions:\n  contents: read\n")
+    assert no_inputs.len() == 0
+    let flow = parse_workflow_inputs("on:\n  workflow_dispatch:\n    inputs:\n      tool:\n        type: choice\n        options: [bawk, bfd]\n        required: true\n")
+    assert flow.len() == 1 && flow[0].options.len() == 2 && flow[0].options[0] == "bawk" && flow[0].required
+    // A push-only workflow (no workflow_dispatch trigger at all, as in
+    // op30mmd/adb-front's release.yml) parses to no inputs, not an error.
+    let push_only = parse_workflow_inputs("name: Build and Release\n\non:\n  push:\n    branches:\n      - main\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n")
+    assert push_only.len() == 0
+    let commented = parse_workflow_inputs("on: # triggers\n  workflow_dispatch: # manual run\n    inputs: # choices\n      branch: # the branch\n        description: Branch to run # inline\n        required: true\n        type: string\n")
+    assert commented.len() == 1 && commented[0].name == "branch" && commented[0].required && commented[0].description == "Branch to run"
+    let apos = parse_workflow_inputs("on:\n  workflow_dispatch:\n    inputs:\n      env:\n        description: Don't deploy # prod\n        required: True\n")
+    assert apos.len() == 1 && apos[0].description == "Don't deploy" && apos[0].required
+    let quoted = parse_workflow_inputs("\"on\":\n  \"workflow_dispatch\":\n    inputs:\n      env:\n        required: true\n")
+    assert quoted.len() == 1 && quoted[0].name == "env" && quoted[0].required
+}
+
+test "parses the cli" {
+    let repos = parse_cli(["repos", "--owner", "anomalyco", "--limit", "5"])?
+    assert repos is .Repos { owner: .Some("anomalyco"), limit: 5 }
+    let wf = parse_cli(["workflows", "anomalyco/blood"])?
+    assert wf is .Workflows { repo: "anomalyco/blood" }
+    let tui_cmd = parse_cli(["tui", "--owner", "anomalyco", "--limit", "5"])?
+    assert tui_cmd is .Tui { owner: .Some("anomalyco"), limit: 5 }
+    let trig = parse_cli(["trigger", "--ref", "main", "--input", "env=prod", "--input", "x=1", "anomalyco/blood", "ci.yml"])?
+    assert trig is .Trigger { dry_run: false, workflow: "ci.yml", .. }
+    assert (try parse_cli(["workflows"])).is_err()
+    assert (try parse_cli([])).is_err()
+}
+
+test "lists repos and workflows through the stub client" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"html_url\":\"https://github.com/anomalyco/blood\",\"description\":\"fast\",\"default_branch\":\"main\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repos = fetch_repos(cfg, .Some("anomalyco"), 100)?
+        assert repos.len() == 1 && repos[0].full_name == "anomalyco/blood"
+        let workflows = fetch_workflows(cfg, "anomalyco", "blood")?
+        assert workflows.len() == 1 && workflows[0].id == 7
+        run(Command.All { owner: .Some("anomalyco"), limit: 0 }, cfg)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("anomalyco/blood [public] default: main")
+        assert out.contains("7 .github/workflows/ci.yml \"CI\" [active]")
+    }
+}
+
+test "triggers a workflow through the stub client" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test } {
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/workflows/ci.yml/dispatches", 204, "")
+        let cfg = Config { base: "https://api.github.com", token: "test-token" }
+        let inputs: Map<str, str> = Map.new()
+        inputs.insert("env", "prod")
+        let message = trigger_workflow(cfg, "anomalyco", "blood", "ci.yml", .Some("main"), move inputs, false)?
+        assert message == "triggered ci.yml in anomalyco/blood at main (status 204)"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let req = requests[0].clone()
+        assert req.url == "https://api.github.com/repos/anomalyco/blood/actions/workflows/ci.yml/dispatches"
+        match req.body {
+            .Json { data } => assert data == "{\"ref\":\"main\",\"inputs\":{\"env\":\"prod\"}}",
+            _ => assert false,
+        }
+        assert req.headers.get("Authorization") == .Some("Bearer test-token")
+    }
+}
+
+test "reports a trigger dry run without posting" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let message = trigger_workflow(cfg, "anomalyco", "blood", "ci.yml", .Some("main"), Map.new(), true)?
+        assert message.starts_with("POST https://api.github.com/repos/anomalyco/blood/actions/workflows/ci.yml/dispatches")
+        assert message.contains("{\"ref\":\"main\"}")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "resolves the default branch before triggering" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood", 200, "{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"develop\"}")
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/workflows/99/dispatches", 200, "{\"workflow_run_id\":555,\"html_url\":\"https://github.com/anomalyco/blood/actions/runs/555\"}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        run(Command.Trigger { git_ref: .None, inputs: [], dry_run: false, repo: "anomalyco/blood", workflow: "99" }, cfg)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("triggered 99 in anomalyco/blood at develop (run 555: https://github.com/anomalyco/blood/actions/runs/555)")
+    }
+}
+
+test "surfaces a github api error" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/nope/nope/actions/workflows", 404, "{\"message\":\"Not Found\"}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let result = try { fetch_workflows(cfg, "nope", "nope")?; false } catch { Failure { message } => message.contains("404") && message.contains("Not Found") }
+        assert result
+    }
+}
+
+test "parses runs and jobs json with null conclusions" {
+    let runs = parse_runs_json("{\"total_count\":2,\"workflow_runs\":[{\"id\":11,\"name\":\"CI\",\"workflow_id\":7,\"status\":\"in_progress\",\"conclusion\":null,\"head_branch\":\"main\",\"head_sha\":\"abcdef123456\",\"event\":\"push\",\"html_url\":\"https://github.com/a/b/actions/runs/11\",\"created_at\":\"2026-01-01T00:00:00Z\",\"run_number\":3},{\"id\":10,\"name\":\"CI\",\"workflow_id\":7,\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\",\"head_sha\":\"1234567\",\"event\":\"push\",\"html_url\":\"\",\"created_at\":\"\",\"run_number\":2}]}")?
+    assert runs.len() == 2
+    assert runs[0].id == 11 && runs[0].status == "in_progress" && runs[0].conclusion.len() == 0 && runs[0].run_number == 3
+    assert run_is_active(runs[0].status) && !run_is_active(runs[1].status)
+    let jobs = parse_jobs_json("{\"total_count\":1,\"jobs\":[{\"id\":99,\"run_id\":11,\"name\":\"build\",\"status\":\"in_progress\",\"conclusion\":null,\"html_url\":\"https://github.com/a/b/actions/runs/11/job/99\",\"steps\":[{\"name\":\"Set up job\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":1,\"started_at\":\"2026-01-01T00:00:00Z\",\"completed_at\":\"2026-01-01T00:01:00Z\"},{\"name\":\"Build\",\"status\":\"in_progress\",\"conclusion\":null,\"number\":2}]}]}")?
+    assert jobs.len() == 1 && jobs[0].steps.len() == 2
+    assert jobs[0].steps[0].name == "Set up job" && jobs[0].steps[1].conclusion.len() == 0
+    assert jobs[0].steps[0].status == "completed" && jobs[0].steps[1].status == "in_progress"
+    let branches = parse_branches_json("[{\"name\":\"dev\",\"protected\":true},{\"name\":\"main\",\"protected\":false}]")?
+    assert branches.len() == 2 && branches[0].name == "dev" && branches[0].protected && !branches[1].protected
+}
+
+test "cleans log line timestamps and bom" {
+    let lines = clean_log_lines("\u{feff}2026-01-01T00:00:00.1234567Z hello world\nplain line\n2026-01-01T00:00:01Z ##[group]Run tests\n")
+    assert lines.len() == 3
+    assert lines[0] == "hello world"
+    assert lines[1] == "plain line"
+    assert lines[2] == "##[group]Run tests"
+    let uni = clean_log_lines("123456789012345678é hello\n🔥🔥🔥🔥🔥 done\n")
+    assert uni.len() == 2 && uni[0] == "123456789012345678é hello" && uni[1] == "🔥🔥🔥🔥🔥 done"
+}
+
+test "parses runs jobs and logs cli" {
+    let runs = parse_cli(["runs", "anomalyco/blood"])?
+    assert runs is .Runs { all: false, repo: "anomalyco/blood" }
+    let all_runs = parse_cli(["runs", "--all", "anomalyco/blood"])?
+    assert all_runs is .Runs { all: true, .. }
+    let jobs = parse_cli(["jobs", "anomalyco/blood", "123"])?
+    assert jobs is .Jobs { repo: "anomalyco/blood", run_id: 123 }
+    let running = parse_cli(["running"])?
+    assert running is .Running { owner: .None, limit: 0 }
+    let running_owner = parse_cli(["running", "--owner", "anomalyco", "--limit", "5"])?
+    assert running_owner is .Running { owner: .Some("anomalyco"), limit: 5 }
+    let logs = parse_cli(["logs", "--step", "2", "anomalyco/blood", "123"])?
+    assert logs is .Logs { step: .Some(2), job: .None, run_id: 123, .. }
+    assert (try parse_cli(["jobs", "anomalyco/blood"])).is_err()
+}
+
+test "lists only active runs through the stub client" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs", 200, "{\"total_count\":2,\"workflow_runs\":[{\"id\":11,\"name\":\"CI\",\"status\":\"in_progress\",\"head_branch\":\"main\"},{\"id\":10,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\"}]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let active = fetch_workflow_runs(cfg, "anomalyco", "blood", true)?
+        assert active.len() == 1 && active[0].id == 11
+        let all = fetch_workflow_runs(cfg, "anomalyco", "blood", false)?
+        assert all.len() == 2
+    }
+}
+
+test "lists running jobs across the account through the stub client" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":false,\"default_branch\":\"main\"},{\"name\":\"idle\",\"full_name\":\"anomalyco/idle\",\"private\":false,\"default_branch\":\"main\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs", 200, "{\"total_count\":2,\"workflow_runs\":[{\"id\":55,\"name\":\"CI\",\"status\":\"in_progress\",\"head_branch\":\"main\"},{\"id\":54,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs/55/jobs", 200, "{\"total_count\":3,\"jobs\":[{\"id\":99,\"run_id\":55,\"name\":\"build\",\"status\":\"in_progress\",\"conclusion\":null,\"steps\":[{\"name\":\"Build\",\"status\":\"in_progress\",\"number\":2}]},{\"id\":98,\"run_id\":55,\"name\":\"cleanup\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[]},{\"id\":97,\"run_id\":55,\"name\":\"package\",\"status\":\"queued\",\"conclusion\":null,\"steps\":[]}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/runs", 200, "{\"total_count\":1,\"workflow_runs\":[{\"id\":77,\"name\":\"Deploy\",\"status\":\"queued\",\"head_branch\":\"main\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/runs/77/jobs", 200, "{\"total_count\":1,\"jobs\":[{\"id\":44,\"run_id\":77,\"name\":\"deploy\",\"status\":\"in_progress\",\"conclusion\":null,\"steps\":[{\"name\":\"Deploy\",\"status\":\"in_progress\",\"number\":1}]}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/idle/actions/runs", 200, "{\"total_count\":1,\"workflow_runs\":[{\"id\":9,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\"}]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let blood_jobs = fetch_repo_running_jobs(cfg, "anomalyco", "blood")?
+        assert blood_jobs.len() == 2 && blood_jobs[0].id == 99 && blood_jobs[1].id == 97
+        assert blood_jobs[0].repo_full_name == "anomalyco/blood" && blood_jobs[1].repo_full_name == "anomalyco/blood"
+        let repos = fetch_repos(cfg, .Some("anomalyco"), 0)?
+        let all_jobs = fetch_account_running_jobs(cfg, repos)
+        assert all_jobs.len() == 3
+        let other_jobs: Vec<Job> = match all_jobs[1].clone() {
+            .Ok(jobs) => jobs,
+            .Err(_) => [],
+        }
+        assert other_jobs.len() == 1 && other_jobs[0].id == 44 && other_jobs[0].repo_full_name == "anomalyco/other"
+        run(Command.Running { owner: .Some("anomalyco"), limit: 0 }, cfg)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("anomalyco/blood:\n  99 build [in_progress] (run 55)")
+        assert out.contains("97 package [queued] (run 55)")
+        assert !out.contains("cleanup")
+        assert out.contains("anomalyco/other:\n  44 deploy [in_progress] (run 77)")
+        assert out.contains("anomalyco/idle: (no running jobs)")
+    }
+}
+
+test "fetches a finished step log through the redirect without auth" {
+    provide { http.Client.Stub(.empty()) } {
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        headers.set("Location", "https://blob.example.test/step.log")?
+        let route = http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/repos/anomalyco/blood/actions/jobs/99/steps/2/logs" }, 302, move headers, [])
+        http.ClientStubCtrl.add_route(route)
+        http.ClientStubCtrl.on_get("/step.log", 200, "2026-01-01T00:00:00.0000000Z step two output\n2026-01-01T00:00:01.0000000Z done\n")
+        let cfg = Config { base: "https://api.github.com", token: "secret-token" }
+        let text = fetch_step_logs(cfg, "anomalyco", "blood", 99, 2)?
+        assert clean_log_lines(text)[0] == "step two output"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        assert requests[1].url == "https://blob.example.test/step.log"
+        assert requests[1].headers.get("Authorization") is .None
+    }
+}
+
+test "reports step logs as unavailable while the step runs" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/jobs/99/steps/3/logs", 404, "{\"message\":\"Not Found\"}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let result = try { fetch_step_logs(cfg, "anomalyco", "blood", 99, 3)?; "" } catch { Failure { message } => message }
+        assert result.contains("not available for step 3")
+        assert result.contains("only publishes a step's log after the step completes")
+    }
+}
+
+test "prints logs of completed steps only" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs/55/jobs", 200, "{\"total_count\":1,\"jobs\":[{\"id\":99,\"run_id\":55,\"name\":\"build\",\"status\":\"in_progress\",\"conclusion\":null,\"steps\":[{\"name\":\"Checkout\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":2},{\"name\":\"Build\",\"status\":\"in_progress\",\"conclusion\":null,\"number\":3}]}]}")
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        headers.set("Location", "https://blob.example.test/step2.log")?
+        let route = http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/repos/anomalyco/blood/actions/jobs/99/steps/2/logs" }, 302, move headers, [])
+        http.ClientStubCtrl.add_route(route)
+        http.ClientStubCtrl.on_get("/step2.log", 200, "2026-01-01T00:00:00.0000000Z checked out abc\n")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        run(Command.Logs { job: .None, step: .None, repo: "anomalyco/blood", run_id: 55 }, cfg)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("== job 99 build [in_progress]")
+        assert out.contains("--- step 2 Checkout\nchecked out abc")
+        assert out.contains("--- step 3 Build: logs not available until the step completes")
+    }
+}
+
+test "redirect errors do not leak signed log url credentials" {
+    provide { http.Client.Stub(.empty()) } {
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        headers.set("Location", "https://blob.example.test/step.log?sig=SECRET123")?
+        let route = http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/repos/anomalyco/blood/actions/jobs/99/steps/2/logs" }, 302, move headers, [])
+        http.ClientStubCtrl.add_route(route)
+        http.ClientStubCtrl.on_get("/step.log", 500, "boom")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let result = try { fetch_step_logs(cfg, "anomalyco", "blood", 99, 2)?; "" } catch { Failure { message } => message }
+        assert !result.contains("SECRET123")
+        assert result.contains("500") || result.contains("404")
+    }
+}
+
+test "reports an unknown job filter for logs" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs/55/jobs", 200, "{\"total_count\":1,\"jobs\":[{\"id\":99,\"run_id\":55,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[]}]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let result = try { run(Command.Logs { job: .Some(999), step: .None, repo: "anomalyco/blood", run_id: 55 }, cfg)?; "" } catch {
+            Failure { message } => message,
+            std.sys.IoError { .. } => "io error",
+        }
+        assert result.contains("job 999 not found")
+    }
+}
+
+test "all command does not print per repo workflow errors while scanning" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"good\",\"full_name\":\"anomalyco/good\",\"private\":false,\"default_branch\":\"main\"},{\"name\":\"bad\",\"full_name\":\"anomalyco/bad\",\"private\":false,\"default_branch\":\"main\"}]")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/good/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/bad/actions/workflows", 404, "{\"message\":\"Not Found\"}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        run(Command.All { owner: .Some("anomalyco"), limit: 0 }, cfg)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("anomalyco/good [public] default: main")
+        assert out.contains("anomalyco/bad [public] default: main")
+        assert !out.contains("workflows unavailable")
+    }
+}
