@@ -13,6 +13,7 @@ pub enum Msg {
     InputsLoaded { gen: u64, workflow_path: str, inputs: Vec<WorkflowInput>, error: str },
     BranchesLoaded { gen: u64, branches: Vec<Branch>, error: str },
     TriggerDone { gen: u64, message: str, error: str },
+    CancelDone { gen: u64, run_id: u64, message: str, error: str },
     JobsLoaded { gen: u64, jobs: Vec<Job>, error: str },
     StepLogsLoaded { gen: u64, job_id: u64, job_name: str, step_number: u64, step_name: str, lines: Vec<str>, error: str },
     Tick,
@@ -25,6 +26,7 @@ pub enum MiscRequest {
     Inputs { gen: u64, full_name: str, workflow_path: str },
     Branches { gen: u64, full_name: str },
     Trigger { gen: u64, owner: str, repo: str, workflow: str, git_ref: Option<str>, inputs: Map<str, str>, dry_run: bool },
+    CancelRun { gen: u64, full_name: str, run_id: u64 },
     AccountJobs { gen: u64, repos: Vec<Repo> },
     StepLogs { gen: u64, full_name: str, job_id: u64, job_name: str, step_number: u64, step_name: str },
 }
@@ -82,6 +84,55 @@ pub enum FormField {
     Inputs,
 }
 
+/// TUI colour theme: the `--theme` flag, the `GHW_THEME` environment
+/// variable, or the `T` key when no other choice was made.
+@derive(Copy, Eq)
+pub enum ThemeChoice {
+    Dark,
+    Light,
+}
+
+/// Parses a theme name (`dark` or `light`, case-insensitive, trimmed).
+pub fn parse_theme_choice(name: str) -> ThemeChoice fails { Failure } {
+    match std.text.ascii_lower_str(name.trim()) {
+        "dark" => ThemeChoice.Dark,
+        "light" => ThemeChoice.Light,
+        _ => fail Failure { message: "unknown theme '$name' (expected dark or light)" },
+    }
+}
+
+/// The theme name shown in the header and the status line.
+pub fn ThemeChoice.label(choice: ThemeChoice) -> str {
+    match choice {
+        ThemeChoice.Dark => "dark",
+        ThemeChoice.Light => "light",
+    }
+}
+
+/// The other theme: the `T` key toggles between the two.
+pub fn ThemeChoice.next(choice: ThemeChoice) -> ThemeChoice {
+    match choice {
+        ThemeChoice.Dark => ThemeChoice.Light,
+        ThemeChoice.Light => ThemeChoice.Dark,
+    }
+}
+
+/// The `ui.tokens` mode a theme choice selects.
+pub fn ThemeChoice.tokens(choice: ThemeChoice) -> ui.tokens.Theme {
+    match choice {
+        ThemeChoice.Dark => ui.tokens.Theme.Dark,
+        ThemeChoice.Light => ui.tokens.Theme.Light,
+    }
+}
+
+/// The theme chosen by `$GHW_THEME`, defaulting to dark when it is unset.
+pub fn theme_choice_from_env() -> ThemeChoice needs { std.sys.Env } fails { Failure } {
+    match std.sys.Env.var_non_empty("GHW_THEME") {
+        .Some(name) => parse_theme_choice(name)?,
+        .None => ThemeChoice.Dark,
+    }
+}
+
 /// Workflows already fetched for one repository.
 pub struct CachedWorkflows {
     pub full_name: str,
@@ -107,6 +158,7 @@ pub struct GhwState {
     pub ref_input: tui.TextInputState,
     pub inputs_input: tui.TextInputState,
     pub dry_run: bool,
+    pub theme: ThemeChoice,
     pub status: str,
     pub error: str,
     pub inputs_title: str,
@@ -140,6 +192,10 @@ pub struct GhwState {
     pub job_scroll: u64,
     pub jobs_loading: bool,
     pub jobs_gen: u64,
+    pub cancel_gen: u64,
+    pub cancel_pending: bool,
+    pub cancel_run_id: u64,
+    pub cancel_armed_run: u64,
     pub step_sel: u64,
     pub step_scroll: u64,
     pub log_title: str,
@@ -185,6 +241,7 @@ pub fn GhwState.new(move cfg: Config, move repos: Vec<Repo>, owner_arg: Option<s
         ref_input: tui.TextInputState.single_line(),
         inputs_input: tui.TextInputState.single_line(),
         dry_run: false,
+        theme: ThemeChoice.Dark,
         status: "",
         error: "",
         inputs_title: "",
@@ -218,6 +275,10 @@ pub fn GhwState.new(move cfg: Config, move repos: Vec<Repo>, owner_arg: Option<s
         job_scroll: 0,
         jobs_loading: false,
         jobs_gen: 0,
+        cancel_gen: 0,
+        cancel_pending: false,
+        cancel_run_id: 0,
+        cancel_armed_run: 0,
         step_sel: 0,
         step_scroll: 0,
         log_title: "",
@@ -770,6 +831,48 @@ priv fn request_account_jobs_load(mut s: GhwState, sinks: LoadSinks) {
     }
 }
 
+/// Queues a cancellation of the selected job's run in its repository. The
+/// job carries both the run id and (usually) its repository; the repo pane's
+/// selection is only a fallback for jobs that carry none.
+priv fn request_cancel_run(mut s: GhwState, sinks: LoadSinks) {
+    if s.cancel_pending { return }
+    let ji = match selected_job_idx(s) {
+        .Some(i) => i,
+        .None => {
+            s.error = "no job selected"
+            return
+        },
+    }
+    let run_id = s.jobs[ji].run_id
+    if run_id == 0 {
+        s.error = "selected job has no run id"
+        return
+    }
+    let full_name = match job_repo_full_name(s, s.jobs[ji].id) {
+        .Some(n) => n,
+        .None => match selected_repo_name(s) {
+            .Some(n) => n,
+            .None => {
+                s.error = "no repository selected"
+                return
+            },
+        },
+    }
+    s.cancel_gen += 1
+    s.cancel_pending = true
+    s.cancel_run_id = run_id
+    s.cancel_armed_run = 0
+    s.error = ""
+    s.status = "cancelling run $run_id…"
+    match sinks.misc.try_send(MiscRequest.CancelRun { gen: s.cancel_gen, full_name, run_id }) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.cancel_pending = false
+            s.error = "could not queue cancel"
+        },
+    }
+}
+
 /// The repository a job in the account-wide list belongs to, when known.
 priv fn job_repo_full_name(s: GhwState, job_id: u64) -> Option<str> {
     for job in s.jobs {
@@ -953,6 +1056,25 @@ priv fn run_misc_request(cfg: Config, owner_arg: Option<str>, limit: u64, move r
             } {
                 .Ok(message) => out.push(Msg.TriggerDone { gen, message, error: "" }),
                 .Err(e) => out.push(Msg.TriggerDone { gen, message: "", error: e.message.clone() }),
+            }
+            out
+        },
+        MiscRequest.CancelRun { gen, full_name, run_id } => {
+            let (owner, name) = try {
+                parse_repo_slug(full_name)?
+            } catch {
+                Failure { message } => {
+                    out.push(Msg.CancelDone { gen, run_id, message: "", error: message })
+                    return out
+                },
+            }
+            match try {
+                Result.Ok<str, Failure>(cancel_workflow_run(cfg, owner, name, run_id, false)?)
+            } catch {
+                e => .Err(e),
+            } {
+                .Ok(message) => out.push(Msg.CancelDone { gen, run_id, message, error: "" }),
+                .Err(e) => out.push(Msg.CancelDone { gen, run_id, message: "", error: e.message.clone() }),
             }
             out
         },
@@ -1194,12 +1316,14 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
             RunLevel.Jobs => [
                 tui.kit.KeyHint { key: "j/k", label: "move" },
                 tui.kit.KeyHint { key: "Enter", label: "steps" },
+                tui.kit.KeyHint { key: "x", label: "cancel run" },
                 tui.kit.KeyHint { key: "r", label: "refresh" },
                 tui.kit.KeyHint { key: "Esc", label: "close" },
             ],
             RunLevel.Steps => [
                 tui.kit.KeyHint { key: "j/k", label: "move" },
                 tui.kit.KeyHint { key: "Enter", label: "step logs" },
+                tui.kit.KeyHint { key: "x", label: "cancel run" },
                 tui.kit.KeyHint { key: "r", label: "refresh" },
                 tui.kit.KeyHint { key: "Esc", label: "jobs" },
             ],
@@ -1216,6 +1340,7 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
                 tui.kit.KeyHint { key: "PgUp/PgDn", label: "page" },
                 tui.kit.KeyHint { key: "Tab", label: "workflows" },
                 tui.kit.KeyHint { key: "J", label: "running jobs" },
+                tui.kit.KeyHint { key: "T", label: "theme" },
                 tui.kit.KeyHint { key: "r", label: "refresh" },
                 tui.kit.KeyHint { key: "q", label: "quit" },
             ],
@@ -1225,6 +1350,7 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
                 tui.kit.KeyHint { key: "Enter", label: "trigger" },
                 tui.kit.KeyHint { key: "i", label: "inputs" },
                 tui.kit.KeyHint { key: "J", label: "running jobs" },
+                tui.kit.KeyHint { key: "T", label: "theme" },
                 tui.kit.KeyHint { key: "Tab", label: "repos" },
             ],
         },
@@ -1379,6 +1505,23 @@ priv fn status_suffix(status: str, conclusion: str) -> str {
     if conclusion.len() > 0 { "[$status/$conclusion]".clone() } else { "[$status]".clone() }
 }
 
+/// Foreground for a job or step row: a finished row takes its conclusion's
+/// colour, a live one its status, so the list reads at a glance in either
+/// theme. The selected row keeps the theme text colour on its selection
+/// ground instead (see the emit_*_rows callers).
+priv fn status_foreground(th: tui.Theme, status: str, conclusion: str) -> ui.tokens.PackedColor {
+    match conclusion {
+        "success" => th.ok.foreground,
+        "failure" | "cancelled" | "timed_out" | "startup_failure" | "action_required" => th.danger.foreground,
+        "skipped" | "neutral" | "stale" => th.faint.foreground,
+        _ => match status {
+            "in_progress" => th.accent.foreground,
+            "queued" | "waiting" | "pending" | "requested" => th.quiet.foreground,
+            _ => th.text.foreground,
+        },
+    }
+}
+
 priv fn emit_job_rows(s: GhwState, mut v: tui.View<Msg>) {
     let th = v.theme()
     if s.jobs_loading && s.jobs.len() == 0 {
@@ -1400,7 +1543,7 @@ priv fn emit_job_rows(s: GhwState, mut v: tui.View<Msg>) {
         if pos == s.job_sel {
             v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
         } else {
-            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+            v.text_untrusted(line, foreground: status_foreground(th, job.status, job.conclusion), width: .Fill)
         }
     }
 }
@@ -1430,7 +1573,7 @@ priv fn emit_step_rows(s: GhwState, mut v: tui.View<Msg>) {
         if pos == s.step_sel {
             v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
         } else {
-            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+            v.text_untrusted(line, foreground: status_foreground(th, step.status, step.conclusion), width: .Fill)
         }
     }
 }
@@ -1463,7 +1606,7 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
     let (title, footer) = match s.run_level {
         RunLevel.Jobs => {
             let suffix = if s.jobs_loading { " — loading…" } else { "" }
-            ("Running jobs — entire account (${s.repos.len()} repos)$suffix".clone(), "j/k move · Enter steps · r refresh · Esc close")
+            ("Running jobs — entire account (${s.repos.len()} repos)$suffix".clone(), "j/k move · Enter steps · x cancel run · r refresh · Esc close")
         },
         RunLevel.Steps => {
             let job_title = match selected_job_idx(s) {
@@ -1474,7 +1617,7 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
                 },
                 .None => "",
             }
-            ("Steps — $job_title".clone(), "j/k move · Enter step logs · r refresh · Esc jobs")
+            ("Steps — $job_title".clone(), "j/k move · Enter step logs · x cancel run · r refresh · Esc jobs")
         },
     }
     tui.kit.modal(mut v, "runs", title, width: .fixed(64), height: .fixed(18), border: .Rounded) { v =>
@@ -1485,6 +1628,12 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
         if s.error.len() > 0 && s.mode is UiMode.RunsView {
             v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
         }
+        if s.cancel_pending {
+            v.text("cancelling run ${s.cancel_run_id}…", foreground: th.accent.foreground, width: .Fill)
+        }
+        if s.cancel_armed_run != 0 && !s.cancel_pending {
+            v.text_untrusted("press x again to cancel run ${s.cancel_armed_run}", foreground: th.warn.foreground, width: .Fill)
+        }
         v.text(footer, foreground: th.faint.foreground)
     }
 }
@@ -1492,12 +1641,16 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
 priv fn draw_logs_view(s: GhwState, mut v: tui.View<Msg>) {
     let th = v.theme()
     let title = if s.log_title.len() > 0 { "Logs — ${s.log_title}" } else { "Logs" }
+    let max_scroll = log_max_scroll(s)
+    let first = if s.log_scroll > max_scroll { max_scroll } else { s.log_scroll }
+    let end = if first + 12 > s.log_lines.len() { s.log_lines.len() } else { first + 12 }
+    let position = if s.log_lines.len() == 0 { "no lines" } else { "lines ${first + 1}-${end} of ${s.log_lines.len()}".clone() }
     tui.kit.modal(mut v, "logs", title, width: .fixed(72), height: .fixed(18), border: .Rounded) { v =>
         emit_log_rows(s, mut v)
         if s.error.len() > 0 {
             v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
         }
-        v.text("j/k scroll · PgUp/PgDn page · r refresh · Esc back", foreground: th.faint.foreground)
+        v.text("$position · j/k scroll · PgUp/PgDn page · r refresh · Esc back", foreground: th.faint.foreground)
     }
 }
 
@@ -1562,7 +1715,6 @@ priv fn draw_inputs_view(s: GhwState, mut v: tui.View<Msg>) {
 }
 
 priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
-    let th = v.theme()
     s.cols = v.width().to_u64()
     let h = v.height().to_u64()
     s.rows = h
@@ -1580,7 +1732,7 @@ priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
     s.wf_scroll = window_start(s.wf_scroll, s.wf_sel, wf_indices.len(), avail)
     let auth = if s.cfg.token.len() > 0 { "auth: token" } else { "auth: none (public)" }
     let running_note = if s.jobs.len() > 0 { " · ${s.jobs.len()} running jobs" } else { "" }
-    let header = "ghw — GitHub Actions · $auth · ${s.repos.len()} repos$running_note"
+    let header = "ghw — GitHub Actions · $auth · ${s.repos.len()} repos · ${s.theme.label()} theme$running_note"
     let details = details_line(s)
     let (status_line, is_error) = if s.error.len() > 0 {
         ("error: ${s.error}".clone(), true)
@@ -1606,35 +1758,42 @@ priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
     } else {
         "Workflows"
     }
-    v.col_keyed("root", width: .Fill, height: .Fill, padding: .all(1), gap: 1) { v =>
-        v.text(header, foreground: th.accent.foreground, bold: true, width: .Fill)
-        v.row(width: .Fill, height: .Fill, gap: 2) { v =>
-            tui.kit.panel(mut v, "repos", repos_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
-                if s.filtering && s.pane is .Repos {
-                    tui.text_input_themed(mut v, "repo-filter", mut s.repo_filter, "filter repos…", width: .Fill, height: .fixed(3), border: .Single)
+    // Draw the whole frame in the chosen theme: the runtime keeps its own
+    // (initial) theme, so the choice is re-applied every frame from state —
+    // which is also what makes the `T` toggle take effect immediately.
+    let want = tui.Theme.from(s.theme.tokens(), v.color_depth())
+    v.with_theme(want) { v =>
+        let th = v.theme()
+        v.col_keyed("root", width: .Fill, height: .Fill, padding: .all(1), gap: 1) { v =>
+            v.text(header, foreground: th.accent.foreground, bold: true, width: .Fill)
+            v.row(width: .Fill, height: .Fill, gap: 2) { v =>
+                tui.kit.panel(mut v, "repos", repos_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
+                    if s.filtering && s.pane is .Repos {
+                        tui.text_input_themed(mut v, "repo-filter", mut s.repo_filter, "filter repos…", width: .Fill, height: .fixed(3), border: .Single)
+                    }
+                    emit_repo_rows(s, repo_indices, mut v)
                 }
-                emit_repo_rows(s, repo_indices, mut v)
-            }
-            tui.kit.panel(mut v, "workflows", workflows_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
-                if s.filtering && s.pane is .Workflows {
-                    tui.text_input_themed(mut v, "wf-filter", mut s.wf_filter, "filter workflows…", width: .Fill, height: .fixed(3), border: .Single)
+                tui.kit.panel(mut v, "workflows", workflows_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
+                    if s.filtering && s.pane is .Workflows {
+                        tui.text_input_themed(mut v, "wf-filter", mut s.wf_filter, "filter workflows…", width: .Fill, height: .fixed(3), border: .Single)
+                    }
+                    emit_workflow_rows(s, wf_indices, mut v)
                 }
-                emit_workflow_rows(s, wf_indices, mut v)
             }
-        }
-        v.text_untrusted(details, foreground: th.quiet.foreground, width: .Fill)
-        if is_error {
-            v.text_untrusted(status_line, foreground: th.danger.foreground, width: .Fill)
-        } else {
-            v.text_untrusted(status_line, foreground: th.quiet.foreground, width: .Fill)
-        }
-        tui.kit.key_hints(mut v, "hints", hints)
-        match s.mode {
-            UiMode.TriggerForm => draw_trigger_form(mut s, mut v),
-            UiMode.InputsView => draw_inputs_view(s, mut v),
-            UiMode.RunsView => draw_runs_view(s, mut v),
-            UiMode.LogsView => draw_logs_view(s, mut v),
-            UiMode.Normal => (),
+            v.text_untrusted(details, foreground: th.quiet.foreground, width: .Fill)
+            if is_error {
+                v.text_untrusted(status_line, foreground: th.danger.foreground, width: .Fill)
+            } else {
+                v.text_untrusted(status_line, foreground: th.quiet.foreground, width: .Fill)
+            }
+            tui.kit.key_hints(mut v, "hints", hints)
+            match s.mode {
+                UiMode.TriggerForm => draw_trigger_form(mut s, mut v),
+                UiMode.InputsView => draw_inputs_view(s, mut v),
+                UiMode.RunsView => draw_runs_view(s, mut v),
+                UiMode.LogsView => draw_logs_view(s, mut v),
+                UiMode.Normal => (),
+            }
         }
     }
 }
@@ -1811,6 +1970,23 @@ priv fn update_msg(mut s: GhwState, move msg: Msg, sinks: LoadSinks) -> tui.Acti
                 s.error = ""
                 s.status = message.clone()
                 // Warm the running-jobs cache so the new run is one keypress away.
+                request_account_jobs_load(mut s, sinks)
+            }
+            tui.Action.Redraw
+        },
+        .CancelDone { gen, run_id, message, error } => {
+            if gen != s.cancel_gen {
+                return tui.Action.Redraw
+            }
+            s.cancel_pending = false
+            if error.len() > 0 {
+                s.error = "could not cancel run $run_id: $error"
+            } else {
+                s.error = ""
+                s.status = message.clone()
+                // Refresh so the cancelled run leaves the list promptly;
+                // the periodic tick in the runs view covers a refresh
+                // that could not be queued right now.
                 request_account_jobs_load(mut s, sinks)
             }
             tui.Action.Redraw
@@ -2138,6 +2314,10 @@ priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -
             request_account_jobs_load(mut s, sinks)
             tui.Action.Redraw
         }
+    } else if presses('T', ev) {
+        s.theme = s.theme.next()
+        s.status = "theme: ${s.theme.label()}"
+        tui.Action.Redraw
     } else if presses('r', ev) {
         refresh_repos(mut s, sinks)
         tui.Action.Redraw
@@ -2328,6 +2508,9 @@ priv fn on_event_inputs_view(mut s: GhwState, ev: terminal.Event) -> tui.Action 
 }
 
 priv fn step_runs_list(mut s: GhwState, delta: i64) {
+    // Moving the selection disarms a pending cancel confirmation: the armed
+    // run belongs to the job that was selected when `x` was first pressed.
+    s.cancel_armed_run = 0
     match s.run_level {
         RunLevel.Jobs => {
             if s.jobs.len() == 0 { return }
@@ -2386,6 +2569,7 @@ priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
     if kind == terminal.KEY_RELEASE { return tui.Action.None }
     if code == terminal.KEY_ESCAPE {
         s.error = ""
+        s.cancel_armed_run = 0
         match s.run_level {
             RunLevel.Steps => s.run_level = RunLevel.Jobs,
             RunLevel.Jobs => s.mode = UiMode.Normal,
@@ -2418,6 +2602,30 @@ priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
     }
     if presses('r', ev) {
         request_account_jobs_load(mut s, sinks)
+        return tui.Action.Redraw
+    }
+    if presses('x', ev) {
+        // Two presses: the first arms the selected job's run, the second
+        // (with the selection unchanged) queues the cancellation.
+        let ji = match selected_job_idx(s) {
+            .Some(i) => i,
+            .None => {
+                s.error = "no job selected"
+                return tui.Action.Redraw
+            },
+        }
+        let run_id = s.jobs[ji].run_id
+        if s.cancel_pending {
+            s.status = "cancelling run ${s.cancel_run_id}…"
+            return tui.Action.Redraw
+        }
+        if s.cancel_armed_run == run_id && run_id != 0 {
+            request_cancel_run(mut s, sinks)
+        } else {
+            s.cancel_armed_run = run_id
+            s.error = ""
+            s.status = "press x again to cancel run $run_id (${s.jobs[ji].name})"
+        }
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER || presses('l', ev) || code == terminal.KEY_RIGHT {
@@ -2529,13 +2737,14 @@ priv fn on_event(mut s: GhwState, ev: terminal.Event, _rx: [u8], sinks: LoadSink
 
 /// Runs the full-screen terminal UI. Returns a process exit code.
 /// The caller (a program root) provides `http.Client.Host` and the terminal host layers.
-pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64) -> u8 needs { http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64, theme: ThemeChoice) -> u8 needs { http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
     let worker_cfg = cfg.clone()
     let misc_cfg = cfg.clone()
     let misc_owner = owner.clone()
     let state = GhwState.new(move cfg, [], owner, limit)
+    state.theme = theme
     let config = tui.RunConfig { title: "ghw", mouse: true }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let rt = tui.Runtime.new<Msg>(80, 24, theme.tokens(), terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(64)
@@ -3429,6 +3638,187 @@ test "tui log viewer up and down move the window on every press" {
         assert state.log_scroll == 0
         let _ = on_event(mut state, fake_key(terminal.KEY_PAGE_DOWN), [], sinks)
         assert state.log_scroll == 8
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "parses theme choices and cycles between them" {
+    assert parse_theme_choice("dark")? is ThemeChoice.Dark
+    assert parse_theme_choice(" LIGHT ")? is ThemeChoice.Light
+    assert parse_theme_choice("Dark")? is ThemeChoice.Dark
+    assert (try parse_theme_choice("solarized")).is_err()
+    assert (try parse_theme_choice("")).is_err()
+    assert ThemeChoice.Dark.label() == "dark"
+    assert ThemeChoice.Light.label() == "light"
+    assert ThemeChoice.Dark.next() is ThemeChoice.Light
+    assert ThemeChoice.Light.next() is ThemeChoice.Dark
+    assert ThemeChoice.Dark.tokens() is ui.tokens.Theme.Dark
+    assert ThemeChoice.Light.tokens() is ui.tokens.Theme.Light
+}
+
+test "theme choice reads the environment and defaults to dark" {
+    provide { std.sys.Env.Test } {
+        // Env.Test starts empty: no GHW_THEME means dark, never a prompt.
+        assert theme_choice_from_env()? is ThemeChoice.Dark
+        std.sys.Env.Test.set("GHW_THEME", "light")
+        assert theme_choice_from_env()? is ThemeChoice.Light
+        std.sys.Env.Test.set("GHW_THEME", "bogus")
+        assert (try theme_choice_from_env()).is_err()
+    }
+}
+
+test "tui T toggles the theme and the header shows it" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        assert state.theme is ThemeChoice.Dark
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("dark theme")
+        // Lowercase t is ordinary text input elsewhere and must not toggle.
+        let _ = on_event(mut state, fake_key('t'), [], sinks)
+        assert state.theme is ThemeChoice.Dark
+        let _ = on_event(mut state, fake_key('T'), [], sinks)
+        assert state.theme is ThemeChoice.Light
+        assert state.status == "theme: light"
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("light theme")
+        assert !app.contains("dark theme")
+        // The light ink reaches the encoded frame: the header is drawn in
+        // the accent ink, whose light-theme truecolor value is 0xc52b30.
+        assert app.ansi_str().contains("197;43;48")
+        let _ = on_event(mut state, fake_key('T'), [], sinks)
+        assert state.theme is ThemeChoice.Dark
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "status colours follow the conclusion, then the live status" {
+    let th = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Truecolor)
+    assert status_foreground(th, "completed", "success") == th.ok.foreground
+    assert status_foreground(th, "completed", "failure") == th.danger.foreground
+    assert status_foreground(th, "completed", "cancelled") == th.danger.foreground
+    assert status_foreground(th, "completed", "skipped") == th.faint.foreground
+    assert status_foreground(th, "in_progress", "") == th.accent.foreground
+    assert status_foreground(th, "queued", "") == th.quiet.foreground
+    assert status_foreground(th, "waiting", "") == th.quiet.foreground
+    assert status_foreground(th, "", "") == th.text.foreground
+    // A conclusion wins over a live status (a step can briefly report both).
+    assert status_foreground(th, "in_progress", "failure") == th.danger.foreground
+}
+
+test "tui x twice cancels the selected job run and refreshes" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/runs/55/cancel", 202, "")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs", 200, "{\"total_count\":1,\"workflow_runs\":[{\"id\":55,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"cancelled\",\"head_branch\":\"main\"}]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let build = Job { id: 99, run_id: 55, name: "build", status: "in_progress", conclusion: "", html_url: "", steps: [], repo_full_name: "anomalyco/blood" }
+        let pack = Job { id: 97, run_id: 55, name: "package", status: "queued", conclusion: "", html_url: "", steps: [], repo_full_name: "anomalyco/blood" }
+        state.jobs = [build, pack]
+        state.mode = UiMode.RunsView
+        state.run_level = RunLevel.Jobs
+        // The other repo's job shares the run: arming follows the selection.
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.cancel_armed_run == 55 && !state.cancel_pending
+        assert state.status.contains("press x again to cancel run 55")
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("press x again to cancel run 55")
+        assert app.contains("x cancel run")
+        // Moving the selection disarms; the next x re-arms instead of firing.
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        assert state.cancel_armed_run == 0 && state.job_sel == 1
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.cancel_armed_run == 55 && !state.cancel_pending
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.cancel_pending && state.cancel_run_id == 55 && state.cancel_armed_run == 0
+        assert state.status.contains("cancelling run 55")
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert !state.cancel_pending
+        assert state.status.contains("cancel requested for run 55 in anomalyco/blood (status 202)")
+        // The completion queued a refresh of the account-wide jobs.
+        assert state.jobs_loading
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert !state.jobs_loading && state.jobs.len() == 0
+        let requests = http.ClientStubCtrl.requests()
+        let saw_cancel = false
+        for req in requests {
+            if req.url.contains("/runs/55/cancel") { saw_cancel = true }
+        }
+        assert saw_cancel
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui cancel with no job selected is an error, and a failed cancel reports its run" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        state.mode = UiMode.RunsView
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.error == "no job selected" && !state.cancel_pending
+        // A failed cancellation lands as an error naming the run, and the
+        // pending flag clears so another attempt can be made.
+        state.cancel_gen = 4
+        state.cancel_pending = true
+        state.cancel_run_id = 55
+        state.error = ""
+        let _ = update_msg(mut state, Msg.CancelDone { gen: 4, run_id: 55, message: "", error: "403 Forbidden" }, sinks)
+        assert !state.cancel_pending
+        assert state.error.contains("could not cancel run 55") && state.error.contains("403")
+        // A stale completion (older generation) does not clear a newer one.
+        state.cancel_gen = 5
+        state.cancel_pending = true
+        let _ = update_msg(mut state, Msg.CancelDone { gen: 4, run_id: 55, message: "", error: "" }, sinks)
+        assert state.cancel_pending
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui log footer shows the visible line position" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let lines: Vec<str> = []
+        for i in 0..20u64 {
+            lines.push("line${i}")
+        }
+        state.log_lines = lines
+        state.mode = UiMode.LogsView
+        state.log_scroll = 0
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("lines 1-12 of 20")
+        let _ = on_event(mut state, fake_key(terminal.KEY_END), [], sinks)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("lines 9-20 of 20")
         std.sync.Sink.release(move sinks.workflows)
         std.sync.Sink.release(move sinks.misc)
         let _ = std.sync.Channel.into_vec(move work_ch)
