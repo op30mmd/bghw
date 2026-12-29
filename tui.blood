@@ -13,6 +13,7 @@ pub enum Msg {
     InputsLoaded { gen: u64, workflow_path: str, inputs: Vec<WorkflowInput>, error: str },
     BranchesLoaded { gen: u64, branches: Vec<Branch>, error: str },
     TriggerDone { gen: u64, message: str, error: str },
+    CancelDone { gen: u64, run_id: u64, message: str, error: str },
     JobsLoaded { gen: u64, jobs: Vec<Job>, error: str },
     StepLogsLoaded { gen: u64, job_id: u64, job_name: str, step_number: u64, step_name: str, lines: Vec<str>, error: str },
     Tick,
@@ -25,6 +26,7 @@ pub enum MiscRequest {
     Inputs { gen: u64, full_name: str, workflow_path: str },
     Branches { gen: u64, full_name: str },
     Trigger { gen: u64, owner: str, repo: str, workflow: str, git_ref: Option<str>, inputs: Map<str, str>, dry_run: bool },
+    CancelRun { gen: u64, full_name: str, run_id: u64 },
     AccountJobs { gen: u64, repos: Vec<Repo> },
     StepLogs { gen: u64, full_name: str, job_id: u64, job_name: str, step_number: u64, step_name: str },
 }
@@ -82,6 +84,300 @@ pub enum FormField {
     Inputs,
 }
 
+/// TUI colour theme: a named colour palette, chosen by the `--theme`
+/// flag, the `GHW_THEME` environment variable, or cycled with the `T` key.
+/// Each palette supplies every role the UI paints with (five surface
+/// tones, eight text inks, borders derived from them); `resolve` renders
+/// the palette at the terminal's colour depth.
+@derive(Copy, Eq)
+pub enum ThemeChoice {
+    Dark,
+    SolarizedDark,
+    TokyoNight,
+    Gruvbox,
+    Nord,
+    Dracula,
+    Light,
+    SolarizedLight,
+}
+
+/// All palettes, in `T`-key cycle order (dark palettes first).
+pub const THEME_CHOICES: [ThemeChoice; 8] = [
+    ThemeChoice.Dark,
+    ThemeChoice.SolarizedDark,
+    ThemeChoice.TokyoNight,
+    ThemeChoice.Gruvbox,
+    ThemeChoice.Nord,
+    ThemeChoice.Dracula,
+    ThemeChoice.Light,
+    ThemeChoice.SolarizedLight,
+]
+
+/// Parses a palette name (`solarized-dark`, `tokyo-night`, …;
+/// case-insensitive, trimmed). `blood`, `solarized`, and `tokyonight`
+/// are accepted as aliases for the defaults they most resemble.
+pub fn parse_theme_choice(name: str) -> ThemeChoice fails { Failure } {
+    match std.text.ascii_lower_str(name.trim()) {
+        "dark" | "blood" => ThemeChoice.Dark,
+        "solarized-dark" | "solarized" => ThemeChoice.SolarizedDark,
+        "tokyo-night" | "tokyonight" => ThemeChoice.TokyoNight,
+        "gruvbox" => ThemeChoice.Gruvbox,
+        "nord" => ThemeChoice.Nord,
+        "dracula" => ThemeChoice.Dracula,
+        "light" => ThemeChoice.Light,
+        "solarized-light" => ThemeChoice.SolarizedLight,
+        _ => {
+            let names: Vec<str> = [choice.slug() for choice in THEME_CHOICES]
+            fail Failure { message: "unknown theme '$name' (expected one of: ${std.text.join(names, ", ")})" }
+        },
+    }
+}
+
+/// The palette slug accepted by `--theme` and `$GHW_THEME`.
+pub fn ThemeChoice.slug(choice: ThemeChoice) -> str {
+    match choice {
+        ThemeChoice.Dark => "dark",
+        ThemeChoice.SolarizedDark => "solarized-dark",
+        ThemeChoice.TokyoNight => "tokyo-night",
+        ThemeChoice.Gruvbox => "gruvbox",
+        ThemeChoice.Nord => "nord",
+        ThemeChoice.Dracula => "dracula",
+        ThemeChoice.Light => "light",
+        ThemeChoice.SolarizedLight => "solarized-light",
+    }
+}
+
+/// The display name shown in the header and the status line.
+pub fn ThemeChoice.label(choice: ThemeChoice) -> str {
+    match choice {
+        ThemeChoice.Dark => "Dark",
+        ThemeChoice.SolarizedDark => "Solarized Dark",
+        ThemeChoice.TokyoNight => "Tokyo Night",
+        ThemeChoice.Gruvbox => "Gruvbox",
+        ThemeChoice.Nord => "Nord",
+        ThemeChoice.Dracula => "Dracula",
+        ThemeChoice.Light => "Light",
+        ThemeChoice.SolarizedLight => "Solarized Light",
+    }
+}
+
+/// The next palette in cycle order: the `T` key advances through
+/// [[THEME_CHOICES]] and wraps back to the default dark palette.
+pub fn ThemeChoice.next(choice: ThemeChoice) -> ThemeChoice {
+    for i in 0..THEME_CHOICES.len() {
+        if THEME_CHOICES[i] == choice {
+            if i + 1 >= THEME_CHOICES.len() { return THEME_CHOICES[0] }
+            return THEME_CHOICES[i + 1]
+        }
+    }
+    ThemeChoice.Dark
+}
+
+/// The `ui.tokens` mode a palette belongs to: the runtime is seeded with
+/// it (ground detection and encoder look follow the mode), while the
+/// palette's own colours are applied per frame by `resolve`.
+pub fn ThemeChoice.tokens(choice: ThemeChoice) -> ui.tokens.Theme {
+    match choice {
+        ThemeChoice.Light => ui.tokens.Theme.Light,
+        ThemeChoice.SolarizedLight => ui.tokens.Theme.Light,
+        _ => ui.tokens.Theme.Dark,
+    }
+}
+
+/// One full colour palette as `0xRRGGBB` hex values: five surface tones
+/// (darkest to most raised, `selected` one step above `overlay`) and the
+/// eight text inks. Light palettes order their tones light-to-dark
+/// instead (mirrored ladder), so `selected` is the darkest ground there.
+@derive(Copy)
+pub struct Palette {
+    pub mode: ui.tokens.Theme,
+    pub sunken: u32,
+    pub base: u32,
+    pub raised: u32,
+    pub overlay: u32,
+    pub selected: u32,
+    pub text: u32,
+    pub quiet: u32,
+    pub faint: u32,
+    pub accent: u32,
+    pub link: u32,
+    pub ok: u32,
+    pub warn: u32,
+    pub danger: u32,
+}
+
+/// The colour palette a theme choice selects.
+pub fn ThemeChoice.palette(choice: ThemeChoice) -> Palette {
+    match choice {
+        ThemeChoice.Dark => Palette {
+            mode: ui.tokens.Theme.Dark,
+            sunken: 0x080b0f, base: 0x0f1216, raised: 0x15191e, overlay: 0x1d2126, selected: 0x232930,
+            text: 0xdee2e7, quiet: 0x9a9fa6, faint: 0x73787f, accent: 0xe8605b, link: 0x93baed, ok: 0x7ccd8e, warn: 0xe0ae57, danger: 0xfb9890,
+        },
+        ThemeChoice.SolarizedDark => Palette {
+            mode: ui.tokens.Theme.Dark,
+            sunken: 0x001e26, base: 0x002b36, raised: 0x073642, overlay: 0x0a4152, selected: 0x0d4a5c,
+            text: 0x93a1a1, quiet: 0x839496, faint: 0x586e75, accent: 0xcb4b16, link: 0x268bd2, ok: 0x859900, warn: 0xb58900, danger: 0xdc322f,
+        },
+        ThemeChoice.TokyoNight => Palette {
+            mode: ui.tokens.Theme.Dark,
+            sunken: 0x16161e, base: 0x1a1b26, raised: 0x1f2335, overlay: 0x24283b, selected: 0x292e42,
+            text: 0xc0caf5, quiet: 0xa9b1d6, faint: 0x565f89, accent: 0x7aa2f7, link: 0x7dcfff, ok: 0x9ece6a, warn: 0xe0af68, danger: 0xf7768e,
+        },
+        ThemeChoice.Gruvbox => Palette {
+            mode: ui.tokens.Theme.Dark,
+            sunken: 0x1d1d1d, base: 0x282828, raised: 0x3c3836, overlay: 0x504945, selected: 0x665c54,
+            text: 0xebdbb2, quiet: 0xbdae93, faint: 0x928374, accent: 0xfe8019, link: 0x83a598, ok: 0xb8bb26, warn: 0xfabd2f, danger: 0xfb4934,
+        },
+        ThemeChoice.Nord => Palette {
+            mode: ui.tokens.Theme.Dark,
+            sunken: 0x272c36, base: 0x2e3440, raised: 0x3b4252, overlay: 0x434c5e, selected: 0x4c566a,
+            text: 0xd8dee9, quiet: 0xa7b1c4, faint: 0x616e88, accent: 0x88c0d0, link: 0x81a1c1, ok: 0xa3be8c, warn: 0xebcb8b, danger: 0xbf616a,
+        },
+        ThemeChoice.Dracula => Palette {
+            mode: ui.tokens.Theme.Dark,
+            sunken: 0x21222c, base: 0x282a36, raised: 0x343746, overlay: 0x44475a, selected: 0x4a4e66,
+            text: 0xf8f8f2, quiet: 0x9aa0b5, faint: 0x6272a4, accent: 0xff79c6, link: 0x8be9fd, ok: 0x50fa7b, warn: 0xf1fa8c, danger: 0xff5555,
+        },
+        ThemeChoice.Light => Palette {
+            mode: ui.tokens.Theme.Light,
+            sunken: 0xffffff, base: 0xf4f7fb, raised: 0xebeff4, overlay: 0xe2e7ed, selected: 0xd4dbe5,
+            text: 0x1e2227, quiet: 0x4e5359, faint: 0x73787f, accent: 0xc52b30, link: 0x215da5, ok: 0x206b38, warn: 0x7e4f04, danger: 0x8e3e3a,
+        },
+        ThemeChoice.SolarizedLight => Palette {
+            mode: ui.tokens.Theme.Light,
+            sunken: 0xeee8d5, base: 0xfdf6e3, raised: 0xfff6dd, overlay: 0xffffff, selected: 0xe8e0c8,
+            text: 0x073642, quiet: 0x586e75, faint: 0x93a1a1, accent: 0xcb4b16, link: 0x268bd2, ok: 0x6f7d00, warn: 0x926b00, danger: 0xc0271f,
+        },
+    }
+}
+
+priv fn cube_value(i: u64) -> u64 {
+    match i {
+        0u64 => 0,
+        1u64 => 95,
+        2u64 => 135,
+        3u64 => 175,
+        4u64 => 215,
+        _ => 255,
+    }
+}
+
+priv fn cube_level(v: u8) -> u64 {
+    let want = v.to_u64()
+    let best: u64 = 0
+    let best_dist: u64 = 999
+    for i in 0..6u64 {
+        let level = cube_value(i)
+        let dist = if level > want { level - want } else { want - level }
+        if dist < best_dist {
+            best = i
+            best_dist = dist
+        }
+    }
+    best
+}
+
+priv fn sq_diff(a: u64, b: u64) -> u64 {
+    let d = if a > b { a - b } else { b - a }
+    d * d
+}
+
+/// The xterm-256 palette index nearest to an RGB colour: whichever of
+/// the 6×6×6 colour cube (16–231) or the grey ramp (232–255) is closer.
+priv fn palette256(r: u8, g: u8, b: u8) -> u8 {
+    let (rv, gv, bv) = (r.to_u64(), g.to_u64(), b.to_u64())
+    let (ri, gi, bi) = (cube_level(r), cube_level(g), cube_level(b))
+    let (cr, cg, cb) = (cube_value(ri), cube_value(gi), cube_value(bi))
+    let cube_dist = sq_diff(rv, cr) + sq_diff(gv, cg) + sq_diff(bv, cb)
+    let avg = (rv + gv + bv) / 3
+    let grey_step: u64 = if avg <= 8 { 0 } else { std.num.min<u64>((avg - 8 + 5) / 10, 23) }
+    let grey = 8 + 10 * grey_step
+    let grey_dist = sq_diff(rv, grey) + sq_diff(gv, grey) + sq_diff(bv, grey)
+    if grey_dist < cube_dist {
+        (232 + grey_step).to_u8()
+    } else {
+        (16 + 36 * ri + 6 * gi + bi).to_u8()
+    }
+}
+
+/// The ANSI 16-colour index nearest to an RGB colour: greys by average
+/// lightness, otherwise the dominant channels (bright when the peak
+/// channel is strong).
+priv fn palette16(r: u8, g: u8, b: u8) -> u8 {
+    let (rv, gv, bv) = (r.to_u64(), g.to_u64(), b.to_u64())
+    let mx = std.num.max<u64>(rv, std.num.max<u64>(gv, bv))
+    let mn = std.num.min<u64>(rv, std.num.min<u64>(gv, bv))
+    if mx - mn <= 24 {
+        let avg = (rv + gv + bv) / 3
+        if avg < 56 { return 0 }
+        if avg < 144 { return 8 }
+        if avg < 216 { return 7 }
+        return 15
+    }
+    let bits: u64 = (if rv > 127 { 1 } else { 0 }) + (if gv > 127 { 2 } else { 0 }) + (if bv > 127 { 4 } else { 0 })
+    let code = if mx > 192 { bits + 8 } else { bits }
+    code.to_u8()
+}
+
+/// One palette colour packed for a terminal colour depth.
+priv fn palette_packed(hex: u32, depth: std.sys.ColorDepth) -> ui.tokens.PackedColor {
+    let r = ((hex >> 16u32) & 0xffu32).to_u8()
+    let g = ((hex >> 8u32) & 0xffu32).to_u8()
+    let b = (hex & 0xffu32).to_u8()
+    match depth {
+        .Truecolor => ui.tokens.PackedColor.rgb(r, g, b),
+        .C256 => ui.tokens.PackedColor.palette(palette256(r, g, b)),
+        .C16 => ui.tokens.PackedColor.ansi(palette16(r, g, b)),
+        .Mono => ui.tokens.PackedColor.default(),
+    }
+}
+
+priv fn palette_pen(hex: u32, depth: std.sys.ColorDepth, bold: bool) -> tui.InkPen {
+    tui.InkPen {
+        foreground: palette_packed(hex, depth),
+        attributes: if bold { ui.tokens.ATTR_BOLD } else { 0u16 },
+    }
+}
+
+/// Resolves a palette choice to the full semantic theme the widgets
+/// paint with at one colour depth: tones and inks from the palette,
+/// borders from the faint ink and the accent, title bold like the
+/// built-in themes.
+pub fn ThemeChoice.resolve(choice: ThemeChoice, depth: std.sys.ColorDepth) -> tui.Theme {
+    let pal = ThemeChoice.palette(choice)
+    let faint = palette_pen(pal.faint, depth, false)
+    let accent = palette_pen(pal.accent, depth, false)
+    tui.Theme {
+        sunken: palette_packed(pal.sunken, depth),
+        base: palette_packed(pal.base, depth),
+        raised: palette_packed(pal.raised, depth),
+        overlay: palette_packed(pal.overlay, depth),
+        selected: palette_packed(pal.selected, depth),
+        text: palette_pen(pal.text, depth, false),
+        title: palette_pen(pal.text, depth, true),
+        quiet: palette_pen(pal.quiet, depth, false),
+        faint,
+        accent,
+        link: palette_pen(pal.link, depth, false),
+        ok: palette_pen(pal.ok, depth, false),
+        warn: palette_pen(pal.warn, depth, false),
+        danger: palette_pen(pal.danger, depth, false),
+        border: faint.foreground,
+        border_focus: accent.foreground,
+        depth,
+        mode: pal.mode,
+    }
+}
+
+/// The theme chosen by `$GHW_THEME`, defaulting to dark when it is unset.
+pub fn theme_choice_from_env() -> ThemeChoice needs { std.sys.Env } fails { Failure } {
+    match std.sys.Env.var_non_empty("GHW_THEME") {
+        .Some(name) => parse_theme_choice(name)?,
+        .None => ThemeChoice.Dark,
+    }
+}
+
 /// Workflows already fetched for one repository.
 pub struct CachedWorkflows {
     pub full_name: str,
@@ -107,6 +403,7 @@ pub struct GhwState {
     pub ref_input: tui.TextInputState,
     pub inputs_input: tui.TextInputState,
     pub dry_run: bool,
+    pub theme: ThemeChoice,
     pub status: str,
     pub error: str,
     pub inputs_title: str,
@@ -140,6 +437,10 @@ pub struct GhwState {
     pub job_scroll: u64,
     pub jobs_loading: bool,
     pub jobs_gen: u64,
+    pub cancel_gen: u64,
+    pub cancel_pending: bool,
+    pub cancel_run_id: u64,
+    pub cancel_armed_run: u64,
     pub step_sel: u64,
     pub step_scroll: u64,
     pub log_title: str,
@@ -185,6 +486,7 @@ pub fn GhwState.new(move cfg: Config, move repos: Vec<Repo>, owner_arg: Option<s
         ref_input: tui.TextInputState.single_line(),
         inputs_input: tui.TextInputState.single_line(),
         dry_run: false,
+        theme: ThemeChoice.Dark,
         status: "",
         error: "",
         inputs_title: "",
@@ -218,6 +520,10 @@ pub fn GhwState.new(move cfg: Config, move repos: Vec<Repo>, owner_arg: Option<s
         job_scroll: 0,
         jobs_loading: false,
         jobs_gen: 0,
+        cancel_gen: 0,
+        cancel_pending: false,
+        cancel_run_id: 0,
+        cancel_armed_run: 0,
         step_sel: 0,
         step_scroll: 0,
         log_title: "",
@@ -770,6 +1076,48 @@ priv fn request_account_jobs_load(mut s: GhwState, sinks: LoadSinks) {
     }
 }
 
+/// Queues a cancellation of the selected job's run in its repository. The
+/// job carries both the run id and (usually) its repository; the repo pane's
+/// selection is only a fallback for jobs that carry none.
+priv fn request_cancel_run(mut s: GhwState, sinks: LoadSinks) {
+    if s.cancel_pending { return }
+    let ji = match selected_job_idx(s) {
+        .Some(i) => i,
+        .None => {
+            s.error = "no job selected"
+            return
+        },
+    }
+    let run_id = s.jobs[ji].run_id
+    if run_id == 0 {
+        s.error = "selected job has no run id"
+        return
+    }
+    let full_name = match job_repo_full_name(s, s.jobs[ji].id) {
+        .Some(n) => n,
+        .None => match selected_repo_name(s) {
+            .Some(n) => n,
+            .None => {
+                s.error = "no repository selected"
+                return
+            },
+        },
+    }
+    s.cancel_gen += 1
+    s.cancel_pending = true
+    s.cancel_run_id = run_id
+    s.cancel_armed_run = 0
+    s.error = ""
+    s.status = "cancelling run $run_id…"
+    match sinks.misc.try_send(MiscRequest.CancelRun { gen: s.cancel_gen, full_name, run_id }) {
+        .Ok(()) => (),
+        .Err(_) => {
+            s.cancel_pending = false
+            s.error = "could not queue cancel"
+        },
+    }
+}
+
 /// The repository a job in the account-wide list belongs to, when known.
 priv fn job_repo_full_name(s: GhwState, job_id: u64) -> Option<str> {
     for job in s.jobs {
@@ -953,6 +1301,25 @@ priv fn run_misc_request(cfg: Config, owner_arg: Option<str>, limit: u64, move r
             } {
                 .Ok(message) => out.push(Msg.TriggerDone { gen, message, error: "" }),
                 .Err(e) => out.push(Msg.TriggerDone { gen, message: "", error: e.message.clone() }),
+            }
+            out
+        },
+        MiscRequest.CancelRun { gen, full_name, run_id } => {
+            let (owner, name) = try {
+                parse_repo_slug(full_name)?
+            } catch {
+                Failure { message } => {
+                    out.push(Msg.CancelDone { gen, run_id, message: "", error: message })
+                    return out
+                },
+            }
+            match try {
+                Result.Ok<str, Failure>(cancel_workflow_run(cfg, owner, name, run_id, false)?)
+            } catch {
+                e => .Err(e),
+            } {
+                .Ok(message) => out.push(Msg.CancelDone { gen, run_id, message, error: "" }),
+                .Err(e) => out.push(Msg.CancelDone { gen, run_id, message: "", error: e.message.clone() }),
             }
             out
         },
@@ -1194,12 +1561,14 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
             RunLevel.Jobs => [
                 tui.kit.KeyHint { key: "j/k", label: "move" },
                 tui.kit.KeyHint { key: "Enter", label: "steps" },
+                tui.kit.KeyHint { key: "x", label: "cancel run" },
                 tui.kit.KeyHint { key: "r", label: "refresh" },
                 tui.kit.KeyHint { key: "Esc", label: "close" },
             ],
             RunLevel.Steps => [
                 tui.kit.KeyHint { key: "j/k", label: "move" },
                 tui.kit.KeyHint { key: "Enter", label: "step logs" },
+                tui.kit.KeyHint { key: "x", label: "cancel run" },
                 tui.kit.KeyHint { key: "r", label: "refresh" },
                 tui.kit.KeyHint { key: "Esc", label: "jobs" },
             ],
@@ -1216,6 +1585,7 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
                 tui.kit.KeyHint { key: "PgUp/PgDn", label: "page" },
                 tui.kit.KeyHint { key: "Tab", label: "workflows" },
                 tui.kit.KeyHint { key: "J", label: "running jobs" },
+                tui.kit.KeyHint { key: "T", label: "theme" },
                 tui.kit.KeyHint { key: "r", label: "refresh" },
                 tui.kit.KeyHint { key: "q", label: "quit" },
             ],
@@ -1225,6 +1595,7 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
                 tui.kit.KeyHint { key: "Enter", label: "trigger" },
                 tui.kit.KeyHint { key: "i", label: "inputs" },
                 tui.kit.KeyHint { key: "J", label: "running jobs" },
+                tui.kit.KeyHint { key: "T", label: "theme" },
                 tui.kit.KeyHint { key: "Tab", label: "repos" },
             ],
         },
@@ -1379,6 +1750,23 @@ priv fn status_suffix(status: str, conclusion: str) -> str {
     if conclusion.len() > 0 { "[$status/$conclusion]".clone() } else { "[$status]".clone() }
 }
 
+/// Foreground for a job or step row: a finished row takes its conclusion's
+/// colour, a live one its status, so the list reads at a glance in either
+/// theme. The selected row keeps the theme text colour on its selection
+/// ground instead (see the emit_*_rows callers).
+priv fn status_foreground(th: tui.Theme, status: str, conclusion: str) -> ui.tokens.PackedColor {
+    match conclusion {
+        "success" => th.ok.foreground,
+        "failure" | "cancelled" | "timed_out" | "startup_failure" | "action_required" => th.danger.foreground,
+        "skipped" | "neutral" | "stale" => th.faint.foreground,
+        _ => match status {
+            "in_progress" => th.accent.foreground,
+            "queued" | "waiting" | "pending" | "requested" => th.quiet.foreground,
+            _ => th.text.foreground,
+        },
+    }
+}
+
 priv fn emit_job_rows(s: GhwState, mut v: tui.View<Msg>) {
     let th = v.theme()
     if s.jobs_loading && s.jobs.len() == 0 {
@@ -1400,7 +1788,7 @@ priv fn emit_job_rows(s: GhwState, mut v: tui.View<Msg>) {
         if pos == s.job_sel {
             v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
         } else {
-            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+            v.text_untrusted(line, foreground: status_foreground(th, job.status, job.conclusion), width: .Fill)
         }
     }
 }
@@ -1430,7 +1818,7 @@ priv fn emit_step_rows(s: GhwState, mut v: tui.View<Msg>) {
         if pos == s.step_sel {
             v.text_untrusted(line, foreground: th.text.foreground, background: th.selected, bold: true, width: .Fill)
         } else {
-            v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
+            v.text_untrusted(line, foreground: status_foreground(th, step.status, step.conclusion), width: .Fill)
         }
     }
 }
@@ -1463,7 +1851,7 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
     let (title, footer) = match s.run_level {
         RunLevel.Jobs => {
             let suffix = if s.jobs_loading { " — loading…" } else { "" }
-            ("Running jobs — entire account (${s.repos.len()} repos)$suffix".clone(), "j/k move · Enter steps · r refresh · Esc close")
+            ("Running jobs — entire account (${s.repos.len()} repos)$suffix".clone(), "j/k move · Enter steps · x cancel run · r refresh · Esc close")
         },
         RunLevel.Steps => {
             let job_title = match selected_job_idx(s) {
@@ -1474,7 +1862,7 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
                 },
                 .None => "",
             }
-            ("Steps — $job_title".clone(), "j/k move · Enter step logs · r refresh · Esc jobs")
+            ("Steps — $job_title".clone(), "j/k move · Enter step logs · x cancel run · r refresh · Esc jobs")
         },
     }
     tui.kit.modal(mut v, "runs", title, width: .fixed(64), height: .fixed(18), border: .Rounded) { v =>
@@ -1485,6 +1873,12 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
         if s.error.len() > 0 && s.mode is UiMode.RunsView {
             v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
         }
+        if s.cancel_pending {
+            v.text("cancelling run ${s.cancel_run_id}…", foreground: th.accent.foreground, width: .Fill)
+        }
+        if s.cancel_armed_run != 0 && !s.cancel_pending {
+            v.text_untrusted("press x again to cancel run ${s.cancel_armed_run}", foreground: th.warn.foreground, width: .Fill)
+        }
         v.text(footer, foreground: th.faint.foreground)
     }
 }
@@ -1492,12 +1886,16 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
 priv fn draw_logs_view(s: GhwState, mut v: tui.View<Msg>) {
     let th = v.theme()
     let title = if s.log_title.len() > 0 { "Logs — ${s.log_title}" } else { "Logs" }
+    let max_scroll = log_max_scroll(s)
+    let first = if s.log_scroll > max_scroll { max_scroll } else { s.log_scroll }
+    let end = if first + 12 > s.log_lines.len() { s.log_lines.len() } else { first + 12 }
+    let position = if s.log_lines.len() == 0 { "no lines" } else { "lines ${first + 1}-${end} of ${s.log_lines.len()}".clone() }
     tui.kit.modal(mut v, "logs", title, width: .fixed(72), height: .fixed(18), border: .Rounded) { v =>
         emit_log_rows(s, mut v)
         if s.error.len() > 0 {
             v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
         }
-        v.text("j/k scroll · PgUp/PgDn page · r refresh · Esc back", foreground: th.faint.foreground)
+        v.text("$position · j/k scroll · PgUp/PgDn page · r refresh · Esc back", foreground: th.faint.foreground)
     }
 }
 
@@ -1562,7 +1960,6 @@ priv fn draw_inputs_view(s: GhwState, mut v: tui.View<Msg>) {
 }
 
 priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
-    let th = v.theme()
     s.cols = v.width().to_u64()
     let h = v.height().to_u64()
     s.rows = h
@@ -1580,7 +1977,7 @@ priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
     s.wf_scroll = window_start(s.wf_scroll, s.wf_sel, wf_indices.len(), avail)
     let auth = if s.cfg.token.len() > 0 { "auth: token" } else { "auth: none (public)" }
     let running_note = if s.jobs.len() > 0 { " · ${s.jobs.len()} running jobs" } else { "" }
-    let header = "ghw — GitHub Actions · $auth · ${s.repos.len()} repos$running_note"
+    let header = "ghw — GitHub Actions · $auth · ${s.repos.len()} repos · ${s.theme.label()} theme$running_note"
     let details = details_line(s)
     let (status_line, is_error) = if s.error.len() > 0 {
         ("error: ${s.error}".clone(), true)
@@ -1606,35 +2003,44 @@ priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
     } else {
         "Workflows"
     }
-    v.col_keyed("root", width: .Fill, height: .Fill, padding: .all(1), gap: 1) { v =>
-        v.text(header, foreground: th.accent.foreground, bold: true, width: .Fill)
-        v.row(width: .Fill, height: .Fill, gap: 2) { v =>
-            tui.kit.panel(mut v, "repos", repos_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
-                if s.filtering && s.pane is .Repos {
-                    tui.text_input_themed(mut v, "repo-filter", mut s.repo_filter, "filter repos…", width: .Fill, height: .fixed(3), border: .Single)
+    // Draw the whole frame in the chosen palette: the runtime keeps its own
+    // (initial) theme, so the choice is re-applied every frame from state —
+    // which is also what makes the `T` key take effect immediately. The
+    // root box paints the palette base over the whole screen, so gaps and
+    // empty cells take the palette ground instead of the runtime's.
+    let want = s.theme.resolve(v.color_depth())
+    v.with_theme(want) { v =>
+        let th = v.theme()
+        v.col_keyed("root", width: .Fill, height: .Fill, padding: .all(1), gap: 1, background: th.base) { v =>
+            v.text(header, foreground: th.accent.foreground, bold: true, width: .Fill)
+            v.row(width: .Fill, height: .Fill, gap: 2) { v =>
+                tui.kit.panel(mut v, "repos", repos_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
+                    if s.filtering && s.pane is .Repos {
+                        tui.text_input_themed(mut v, "repo-filter", mut s.repo_filter, "filter repos…", width: .Fill, height: .fixed(3), border: .Single)
+                    }
+                    emit_repo_rows(s, repo_indices, mut v)
                 }
-                emit_repo_rows(s, repo_indices, mut v)
-            }
-            tui.kit.panel(mut v, "workflows", workflows_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
-                if s.filtering && s.pane is .Workflows {
-                    tui.text_input_themed(mut v, "wf-filter", mut s.wf_filter, "filter workflows…", width: .Fill, height: .fixed(3), border: .Single)
+                tui.kit.panel(mut v, "workflows", workflows_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
+                    if s.filtering && s.pane is .Workflows {
+                        tui.text_input_themed(mut v, "wf-filter", mut s.wf_filter, "filter workflows…", width: .Fill, height: .fixed(3), border: .Single)
+                    }
+                    emit_workflow_rows(s, wf_indices, mut v)
                 }
-                emit_workflow_rows(s, wf_indices, mut v)
             }
-        }
-        v.text_untrusted(details, foreground: th.quiet.foreground, width: .Fill)
-        if is_error {
-            v.text_untrusted(status_line, foreground: th.danger.foreground, width: .Fill)
-        } else {
-            v.text_untrusted(status_line, foreground: th.quiet.foreground, width: .Fill)
-        }
-        tui.kit.key_hints(mut v, "hints", hints)
-        match s.mode {
-            UiMode.TriggerForm => draw_trigger_form(mut s, mut v),
-            UiMode.InputsView => draw_inputs_view(s, mut v),
-            UiMode.RunsView => draw_runs_view(s, mut v),
-            UiMode.LogsView => draw_logs_view(s, mut v),
-            UiMode.Normal => (),
+            v.text_untrusted(details, foreground: th.quiet.foreground, width: .Fill)
+            if is_error {
+                v.text_untrusted(status_line, foreground: th.danger.foreground, width: .Fill)
+            } else {
+                v.text_untrusted(status_line, foreground: th.quiet.foreground, width: .Fill)
+            }
+            tui.kit.key_hints(mut v, "hints", hints)
+            match s.mode {
+                UiMode.TriggerForm => draw_trigger_form(mut s, mut v),
+                UiMode.InputsView => draw_inputs_view(s, mut v),
+                UiMode.RunsView => draw_runs_view(s, mut v),
+                UiMode.LogsView => draw_logs_view(s, mut v),
+                UiMode.Normal => (),
+            }
         }
     }
 }
@@ -1811,6 +2217,23 @@ priv fn update_msg(mut s: GhwState, move msg: Msg, sinks: LoadSinks) -> tui.Acti
                 s.error = ""
                 s.status = message.clone()
                 // Warm the running-jobs cache so the new run is one keypress away.
+                request_account_jobs_load(mut s, sinks)
+            }
+            tui.Action.Redraw
+        },
+        .CancelDone { gen, run_id, message, error } => {
+            if gen != s.cancel_gen {
+                return tui.Action.Redraw
+            }
+            s.cancel_pending = false
+            if error.len() > 0 {
+                s.error = "could not cancel run $run_id: $error"
+            } else {
+                s.error = ""
+                s.status = message.clone()
+                // Refresh so the cancelled run leaves the list promptly;
+                // the periodic tick in the runs view covers a refresh
+                // that could not be queued right now.
                 request_account_jobs_load(mut s, sinks)
             }
             tui.Action.Redraw
@@ -2138,6 +2561,10 @@ priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -
             request_account_jobs_load(mut s, sinks)
             tui.Action.Redraw
         }
+    } else if presses('T', ev) {
+        s.theme = s.theme.next()
+        s.status = "theme: ${s.theme.label()}"
+        tui.Action.Redraw
     } else if presses('r', ev) {
         refresh_repos(mut s, sinks)
         tui.Action.Redraw
@@ -2328,6 +2755,9 @@ priv fn on_event_inputs_view(mut s: GhwState, ev: terminal.Event) -> tui.Action 
 }
 
 priv fn step_runs_list(mut s: GhwState, delta: i64) {
+    // Moving the selection disarms a pending cancel confirmation: the armed
+    // run belongs to the job that was selected when `x` was first pressed.
+    s.cancel_armed_run = 0
     match s.run_level {
         RunLevel.Jobs => {
             if s.jobs.len() == 0 { return }
@@ -2386,6 +2816,7 @@ priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
     if kind == terminal.KEY_RELEASE { return tui.Action.None }
     if code == terminal.KEY_ESCAPE {
         s.error = ""
+        s.cancel_armed_run = 0
         match s.run_level {
             RunLevel.Steps => s.run_level = RunLevel.Jobs,
             RunLevel.Jobs => s.mode = UiMode.Normal,
@@ -2418,6 +2849,30 @@ priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
     }
     if presses('r', ev) {
         request_account_jobs_load(mut s, sinks)
+        return tui.Action.Redraw
+    }
+    if presses('x', ev) {
+        // Two presses: the first arms the selected job's run, the second
+        // (with the selection unchanged) queues the cancellation.
+        let ji = match selected_job_idx(s) {
+            .Some(i) => i,
+            .None => {
+                s.error = "no job selected"
+                return tui.Action.Redraw
+            },
+        }
+        let run_id = s.jobs[ji].run_id
+        if s.cancel_pending {
+            s.status = "cancelling run ${s.cancel_run_id}…"
+            return tui.Action.Redraw
+        }
+        if s.cancel_armed_run == run_id && run_id != 0 {
+            request_cancel_run(mut s, sinks)
+        } else {
+            s.cancel_armed_run = run_id
+            s.error = ""
+            s.status = "press x again to cancel run $run_id (${s.jobs[ji].name})"
+        }
         return tui.Action.Redraw
     }
     if code == terminal.KEY_ENTER || presses('l', ev) || code == terminal.KEY_RIGHT {
@@ -2529,13 +2984,14 @@ priv fn on_event(mut s: GhwState, ev: terminal.Event, _rx: [u8], sinks: LoadSink
 
 /// Runs the full-screen terminal UI. Returns a process exit code.
 /// The caller (a program root) provides `http.Client.Host` and the terminal host layers.
-pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64) -> u8 needs { http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64, theme: ThemeChoice) -> u8 needs { http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
     let worker_cfg = cfg.clone()
     let misc_cfg = cfg.clone()
     let misc_owner = owner.clone()
     let state = GhwState.new(move cfg, [], owner, limit)
+    state.theme = theme
     let config = tui.RunConfig { title: "ghw", mouse: true }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let rt = tui.Runtime.new<Msg>(80, 24, theme.tokens(), terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(64)
@@ -3435,3 +3891,265 @@ test "tui log viewer up and down move the window on every press" {
         let _ = std.sync.Channel.into_vec(move misc_ch)
     }
 }
+
+test "parses theme choices and cycles between them" {
+    assert parse_theme_choice("dark")? is ThemeChoice.Dark
+    assert parse_theme_choice(" LIGHT ")? is ThemeChoice.Light
+    assert parse_theme_choice("Dark")? is ThemeChoice.Dark
+    assert parse_theme_choice("solarized-dark")? is ThemeChoice.SolarizedDark
+    assert parse_theme_choice("solarized-light")? is ThemeChoice.SolarizedLight
+    assert parse_theme_choice("tokyo-night")? is ThemeChoice.TokyoNight
+    assert parse_theme_choice("gruvbox")? is ThemeChoice.Gruvbox
+    assert parse_theme_choice("nord")? is ThemeChoice.Nord
+    assert parse_theme_choice("dracula")? is ThemeChoice.Dracula
+    assert parse_theme_choice("blood")? is ThemeChoice.Dark
+    assert parse_theme_choice("solarized")? is ThemeChoice.SolarizedDark
+    let bad = try { parse_theme_choice("catppuccin")?; "" } catch { Failure { message } => message }
+    assert bad.contains("unknown theme") && bad.contains("tokyo-night")
+    assert (try parse_theme_choice("")).is_err()
+    assert ThemeChoice.Dark.label() == "Dark"
+    assert ThemeChoice.TokyoNight.label() == "Tokyo Night"
+    assert ThemeChoice.SolarizedLight.slug() == "solarized-light"
+    for choice in THEME_CHOICES {
+        assert parse_theme_choice(choice.slug())? == choice
+    }
+    // The T key walks the whole list and wraps back to the default.
+    assert ThemeChoice.Dark.next() is ThemeChoice.SolarizedDark
+    assert ThemeChoice.SolarizedLight.next() is ThemeChoice.Dark
+    let walked: ThemeChoice = loop (cur: ThemeChoice = ThemeChoice.Dark, steps: u64 = 0) {
+        if steps >= THEME_CHOICES.len() { break cur }
+        continue(cur.next(), steps + 1)
+    }
+    assert walked is ThemeChoice.Dark
+    assert THEME_CHOICES.len() == 8
+    assert ThemeChoice.Dark.tokens() is ui.tokens.Theme.Dark
+    assert ThemeChoice.TokyoNight.tokens() is ui.tokens.Theme.Dark
+    assert ThemeChoice.Light.tokens() is ui.tokens.Theme.Light
+    assert ThemeChoice.SolarizedLight.tokens() is ui.tokens.Theme.Light
+}
+
+test "palettes resolve to distinct themes at every depth" {
+    let tokyo = ThemeChoice.TokyoNight.resolve(.Truecolor)
+    assert tokyo.base == ui.tokens.PackedColor.hex(0x1a1b26)
+    assert tokyo.raised == ui.tokens.PackedColor.hex(0x1f2335)
+    assert tokyo.selected == ui.tokens.PackedColor.hex(0x292e42)
+    assert tokyo.text.foreground == ui.tokens.PackedColor.hex(0xc0caf5)
+    assert tokyo.accent.foreground == ui.tokens.PackedColor.hex(0x7aa2f7)
+    assert tokyo.danger.foreground == ui.tokens.PackedColor.hex(0xf7768e)
+    assert tokyo.border == tokyo.faint.foreground
+    assert tokyo.border_focus == tokyo.accent.foreground
+    assert tokyo.title.attributes == ui.tokens.ATTR_BOLD
+    assert tokyo.mode is ui.tokens.Theme.Dark
+    // The built-in dark/light palettes keep their ui.tokens colours.
+    let builtin_dark = ThemeChoice.Dark.resolve(.Truecolor)
+    assert builtin_dark.base == tui.Theme.from(ui.tokens.Theme.Dark, .Truecolor).base
+    assert builtin_dark.text.foreground == tui.Theme.from(ui.tokens.Theme.Dark, .Truecolor).text.foreground
+    let builtin_light = ThemeChoice.Light.resolve(.Truecolor)
+    assert builtin_light.base == tui.Theme.from(ui.tokens.Theme.Light, .Truecolor).base
+    assert builtin_light.mode is ui.tokens.Theme.Light
+    // Every palette has its own ground colour.
+    let bases: Vec<ui.tokens.PackedColor> = []
+    for choice in THEME_CHOICES {
+        let base = choice.resolve(.Truecolor).base
+        for seen in bases.clone() {
+            assert seen != base
+        }
+        bases.push(base)
+    }
+    // Depth fallbacks: 256-colour cube/grey, ANSI 16, and mono defaults.
+    assert palette256(255, 0, 0) == 196
+    assert palette256(0, 0, 0) == 16
+    assert palette256(255, 255, 255) == 231
+    assert palette256(128, 128, 128) == 244
+    assert palette16(255, 0, 0) == 9
+    assert palette16(0, 200, 0) == 10
+    assert palette16(30, 34, 39) == 0
+    assert palette16(240, 240, 240) == 15
+    let c256 = ThemeChoice.Gruvbox.resolve(.C256)
+    assert c256.base == ui.tokens.PackedColor.palette(palette256(0x28, 0x28, 0x28))
+    let mono = ThemeChoice.Nord.resolve(.Mono)
+    assert mono.base.is_default() && mono.text.foreground.is_default()
+    assert mono.title.attributes == ui.tokens.ATTR_BOLD
+}
+
+test "theme choice reads the environment and defaults to dark" {
+    provide { std.sys.Env.Test } {
+        // Env.Test starts empty: no GHW_THEME means dark, never a prompt.
+        assert theme_choice_from_env()? is ThemeChoice.Dark
+        std.sys.Env.Test.set("GHW_THEME", "tokyo-night")
+        assert theme_choice_from_env()? is ThemeChoice.TokyoNight
+        std.sys.Env.Test.set("GHW_THEME", "bogus")
+        assert (try theme_choice_from_env()).is_err()
+    }
+}
+
+test "tui T cycles palettes and the header and frame follow" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        assert state.theme is ThemeChoice.Dark
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("Dark theme")
+        // Lowercase t is ordinary text input elsewhere and must not cycle.
+        let _ = on_event(mut state, fake_key('t'), [], sinks)
+        assert state.theme is ThemeChoice.Dark
+        let _ = on_event(mut state, fake_key('T'), [], sinks)
+        assert state.theme is ThemeChoice.SolarizedDark
+        assert state.status == "theme: Solarized Dark"
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("Solarized Dark theme")
+        // The palette ground reaches the encoded frame, gaps included:
+        // solarized base03 is 0x002b36.
+        assert app.ansi_str().contains("0;43;54")
+        // Cycle on to the light palette: no dark ground may remain in the
+        // frame (the runtime ground is dark; the root box paints over it).
+        for _press in 0..5u64 {
+            let _ = on_event(mut state, fake_key('T'), [], sinks)
+        }
+        assert state.theme is ThemeChoice.Light
+        assert state.status == "theme: Light"
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("Light theme")
+        assert !app.contains("Dark theme")
+        assert app.ansi_str().contains("197;43;48")
+        assert app.ansi_str().contains("244;247;251")
+        assert !app.ansi_str().contains("15;18;22")
+        let _ = on_event(mut state, fake_key('T'), [], sinks)
+        assert state.theme is ThemeChoice.SolarizedLight
+        let _ = on_event(mut state, fake_key('T'), [], sinks)
+        assert state.theme is ThemeChoice.Dark
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "status colours follow the conclusion, then the live status" {
+    let th = tui.Theme.from(ui.tokens.Theme.Dark, std.sys.ColorDepth.Truecolor)
+    assert status_foreground(th, "completed", "success") == th.ok.foreground
+    assert status_foreground(th, "completed", "failure") == th.danger.foreground
+    assert status_foreground(th, "completed", "cancelled") == th.danger.foreground
+    assert status_foreground(th, "completed", "skipped") == th.faint.foreground
+    assert status_foreground(th, "in_progress", "") == th.accent.foreground
+    assert status_foreground(th, "queued", "") == th.quiet.foreground
+    assert status_foreground(th, "waiting", "") == th.quiet.foreground
+    assert status_foreground(th, "", "") == th.text.foreground
+    // A conclusion wins over a live status (a step can briefly report both).
+    assert status_foreground(th, "in_progress", "failure") == th.danger.foreground
+}
+
+test "tui x twice cancels the selected job run and refreshes" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/runs/55/cancel", 202, "")
+        http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs", 200, "{\"total_count\":1,\"workflow_runs\":[{\"id\":55,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"cancelled\",\"head_branch\":\"main\"}]}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let build = Job { id: 99, run_id: 55, name: "build", status: "in_progress", conclusion: "", html_url: "", steps: [], repo_full_name: "anomalyco/blood" }
+        let pack = Job { id: 97, run_id: 55, name: "package", status: "queued", conclusion: "", html_url: "", steps: [], repo_full_name: "anomalyco/blood" }
+        state.jobs = [build, pack]
+        state.mode = UiMode.RunsView
+        state.run_level = RunLevel.Jobs
+        // The other repo's job shares the run: arming follows the selection.
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.cancel_armed_run == 55 && !state.cancel_pending
+        assert state.status.contains("press x again to cancel run 55")
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("press x again to cancel run 55")
+        assert app.contains("x cancel run")
+        // Moving the selection disarms; the next x re-arms instead of firing.
+        let _ = on_event(mut state, fake_key('j'), [], sinks)
+        assert state.cancel_armed_run == 0 && state.job_sel == 1
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.cancel_armed_run == 55 && !state.cancel_pending
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.cancel_pending && state.cancel_run_id == 55 && state.cancel_armed_run == 0
+        assert state.status.contains("cancelling run 55")
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert !state.cancel_pending
+        assert state.status.contains("cancel requested for run 55 in anomalyco/blood (status 202)")
+        // The completion queued a refresh of the account-wide jobs.
+        assert state.jobs_loading
+        drive_one_misc(mut state, misc_ch, sinks)
+        assert !state.jobs_loading && state.jobs.len() == 0
+        let requests = http.ClientStubCtrl.requests()
+        let saw_cancel = false
+        for req in requests {
+            if req.url.contains("/runs/55/cancel") { saw_cancel = true }
+        }
+        assert saw_cancel
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui cancel with no job selected is an error, and a failed cancel reports its run" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        state.mode = UiMode.RunsView
+        let _ = on_event(mut state, fake_key('x'), [], sinks)
+        assert state.error == "no job selected" && !state.cancel_pending
+        // A failed cancellation lands as an error naming the run, and the
+        // pending flag clears so another attempt can be made.
+        state.cancel_gen = 4
+        state.cancel_pending = true
+        state.cancel_run_id = 55
+        state.error = ""
+        let _ = update_msg(mut state, Msg.CancelDone { gen: 4, run_id: 55, message: "", error: "403 Forbidden" }, sinks)
+        assert !state.cancel_pending
+        assert state.error.contains("could not cancel run 55") && state.error.contains("403")
+        // A stale completion (older generation) does not clear a newer one.
+        state.cancel_gen = 5
+        state.cancel_pending = true
+        let _ = update_msg(mut state, Msg.CancelDone { gen: 4, run_id: 55, message: "", error: "" }, sinks)
+        assert state.cancel_pending
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "tui log footer shows the visible line position" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let lines: Vec<str> = []
+        for i in 0..20u64 {
+            lines.push("line${i}")
+        }
+        state.log_lines = lines
+        state.mode = UiMode.LogsView
+        state.log_scroll = 0
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("lines 1-12 of 20")
+        let _ = on_event(mut state, fake_key(terminal.KEY_END), [], sinks)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.contains("lines 9-20 of 20")
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+

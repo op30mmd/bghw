@@ -138,6 +138,8 @@ pub enum Command {
         owner: Option<str>,
         @cli.Command(last_wins: true, default: "100", value_name: "N", help: "Maximum repos to load (0 = all)")
         limit: u64,
+        @cli.Command(last_wins: true, long: "theme", value_name: "NAME", help: "TUI colour palette: dark, solarized-dark, tokyo-night, gruvbox, nord, dracula, light, or solarized-light (default: the GHW_THEME environment variable, else dark)")
+        theme: Option<str>,
     },
     @cli.Command(help: "Trigger a workflow run (workflow_dispatch)")
     Trigger {
@@ -151,6 +153,15 @@ pub enum Command {
         repo: str,
         @cli.Command(positional: true, value_name: "WORKFLOW", help: "Workflow id, name, or file name such as ci.yml")
         workflow: str,
+    },
+    @cli.Command(help: "Cancel a queued/in-progress workflow run")
+    Cancel {
+        @cli.Command(long: "dry-run", help: "Print the request that would be sent, without sending it")
+        dry_run: bool,
+        @cli.Command(positional: true, value_name: "OWNER/REPO", help: "Repository holding the run")
+        repo: str,
+        @cli.Command(positional: true, value_name: "RUN_ID", help: "Workflow run id to cancel")
+        run_id: u64,
     },
     @cli.Command(help: "List queued/in-progress workflow runs in OWNER/REPO")
     Runs {
@@ -543,6 +554,13 @@ priv fn api_post_json(cfg: Config, path: str, body_json: str) -> (u16, str) need
     execute_checked(move req)?
 }
 
+priv fn api_post(cfg: Config, path: str) -> (u16, str) needs { http.Client } fails { Failure } {
+    let base = trimmed_base(cfg)
+    let url = "$base$path"
+    let req = with_headers(http.ClientRequest.post(url), cfg, "application/vnd.github+json")?
+    execute_checked(move req)?
+}
+
 priv fn parse_repos_page(el: std.json.Cursor) -> Repo fails { std.json.Bad } {
     Repo {
         full_name: el.str_or("full_name", "")?,
@@ -812,6 +830,26 @@ pub fn trigger_workflow(cfg: Config, owner: str, repo: str, workflow: str, git_r
         .Some(d) => "triggered $workflow_id in $owner/$repo at $resolved_ref ($d)",
         .None => "triggered $workflow_id in $owner/$repo at $resolved_ref (status $status)",
     }
+}
+
+/// Asks GitHub to cancel one queued/in-progress run by sending
+/// `POST /repos/{owner}/{repo}/actions/runs/{run_id}/cancel` (no body),
+/// unless `dry_run`, in which case the request line is reported instead.
+/// Returns a report line. GitHub answers 202 when the cancellation is
+/// accepted; a run that already finished is answered with an error.
+pub fn cancel_workflow_run(cfg: Config, owner: str, repo: str, run_id: u64, dry_run: bool) -> str needs { http.Client } fails { Failure } {
+    if run_id == 0 {
+        fail Failure { message: "run id must be positive" }
+    }
+    let owner_seg = seg(owner)
+    let repo_seg = seg(repo)
+    let path = "/repos/$owner_seg/$repo_seg/actions/runs/$run_id/cancel"
+    if dry_run {
+        let base = trimmed_base(cfg)
+        return "POST $base$path".clone()
+    }
+    let (status, _) = api_post(cfg, path)?
+    "cancel requested for run $run_id in $owner/$repo (status $status)"
 }
 
 priv fn workflow_file_for(cfg: Config, owner: str, repo: str, workflow: str) -> str needs { http.Client } fails { Failure } {
@@ -1378,6 +1416,11 @@ priv fn run(cmd: Command, cfg: Config) -> () needs { http.Client, std.tasks.Task
             let message = trigger_workflow(cfg, owner, name, workflow, git_ref, move pairs, dry_run)?
             std.sys.Stdio.write_out("$message\n")?
         },
+        Command.Cancel { dry_run, repo, run_id } => {
+            let (owner, name) = parse_repo_slug(repo)?
+            let message = cancel_workflow_run(cfg, owner, name, run_id, dry_run)?
+            std.sys.Stdio.write_out("$message\n")?
+        },
         Command.Runs { all, repo } => {
             let (owner, name) = parse_repo_slug(repo)?
             let runs = fetch_workflow_runs(cfg, owner, name, !all)?
@@ -1517,6 +1560,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty 
         }
         let allow_anon = match cmd {
             .Trigger { .. } => false,
+            .Cancel { .. } => false,
             .All { owner: .None, .. } => false,
             .Repos { owner: .None, .. } => false,
             .Running { owner: .None, .. } => false,
@@ -1525,9 +1569,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty 
         }
         let cfg = resolve_config_or_anon(allow_anon)?
         match cmd {
-            .Tui { owner, limit } => {
+            .Tui { owner, limit, theme } => {
+                let choice = match theme {
+                    .Some(name) => parse_theme_choice(name)?,
+                    .None => theme_choice_from_env()?,
+                }
                 provide { http.Client.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-                    tui_main(move cfg, owner, limit)
+                    tui_main(move cfg, owner, limit, choice)
                 }
             },
             _ => {
@@ -1698,9 +1746,16 @@ test "parses the cli" {
     let wf = parse_cli(["workflows", "anomalyco/blood"])?
     assert wf is .Workflows { repo: "anomalyco/blood" }
     let tui_cmd = parse_cli(["tui", "--owner", "anomalyco", "--limit", "5"])?
-    assert tui_cmd is .Tui { owner: .Some("anomalyco"), limit: 5 }
+    assert tui_cmd is .Tui { owner: .Some("anomalyco"), limit: 5, theme: .None }
+    let tui_themed = parse_cli(["tui", "--theme", "light"])?
+    assert tui_themed is .Tui { theme: .Some("light"), .. }
     let trig = parse_cli(["trigger", "--ref", "main", "--input", "env=prod", "--input", "x=1", "anomalyco/blood", "ci.yml"])?
     assert trig is .Trigger { dry_run: false, workflow: "ci.yml", .. }
+    let cancel = parse_cli(["cancel", "anomalyco/blood", "123"])?
+    assert cancel is .Cancel { dry_run: false, repo: "anomalyco/blood", run_id: 123 }
+    let cancel_dry = parse_cli(["cancel", "--dry-run", "anomalyco/blood", "123"])?
+    assert cancel_dry is .Cancel { dry_run: true, run_id: 123, .. }
+    assert (try parse_cli(["cancel", "anomalyco/blood"])).is_err()
     assert (try parse_cli(["workflows"])).is_err()
     assert (try parse_cli([])).is_err()
 }
@@ -1748,6 +1803,44 @@ test "reports a trigger dry run without posting" {
         assert message.starts_with("POST https://api.github.com/repos/anomalyco/blood/actions/workflows/ci.yml/dispatches")
         assert message.contains("{\"ref\":\"main\"}")
         assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "cancels a run through the stub client" {
+    provide { http.Client.Stub(.empty()), std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/runs/55/cancel", 202, "")
+        let cfg = Config { base: "https://api.github.com", token: "test-token" }
+        let message = cancel_workflow_run(cfg, "anomalyco", "blood", 55, false)?
+        assert message == "cancel requested for run 55 in anomalyco/blood (status 202)"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let req = requests[0].clone()
+        assert req.url == "https://api.github.com/repos/anomalyco/blood/actions/runs/55/cancel"
+        assert req.headers.get("Authorization") == .Some("Bearer test-token")
+        run(Command.Cancel { dry_run: false, repo: "anomalyco/blood", run_id: 55 }, cfg)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("cancel requested for run 55 in anomalyco/blood (status 202)")
+    }
+}
+
+test "reports a cancel dry run and rejects run 0 without posting" {
+    provide { http.Client.Stub(.empty()) } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let message = cancel_workflow_run(cfg, "anomalyco", "blood", 55, true)?
+        assert message == "POST https://api.github.com/repos/anomalyco/blood/actions/runs/55/cancel"
+        assert http.ClientStubCtrl.request_count() == 0
+        let bad = try { cancel_workflow_run(cfg, "anomalyco", "blood", 0, false)?; "" } catch { Failure { message } => message }
+        assert bad.contains("run id must be positive")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "surfaces a cancel error for a finished run" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/runs/55/cancel", 403, "{\"message\":\"Forbidden\"}")
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let result = try { cancel_workflow_run(cfg, "anomalyco", "blood", 55, false)?; "" } catch { Failure { message } => message }
+        assert result.contains("403") && result.contains("Forbidden")
     }
 }
 
