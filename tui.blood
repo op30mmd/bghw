@@ -1756,8 +1756,11 @@ priv fn emit_workflow_rows(s: GhwState, indices: Vec<u64>, mut v: tui.View<Msg>)
 }
 
 priv fn emit_input_rows(s: GhwState, mut v: tui.View<Msg>) {
+    // Every text leaf needs an explicit foreground: paint-time fallbacks
+    // use the runtime theme, not the palette swapped in at draw time.
+    let th = v.theme()
     if s.inputs.len() == 0 {
-        v.text("(no workflow_dispatch inputs)", width: .Fill)
+        v.text("(no workflow_dispatch inputs)", foreground: th.quiet.foreground, width: .Fill)
         return
     }
     let start = s.inputs_scroll
@@ -1771,11 +1774,11 @@ priv fn emit_input_rows(s: GhwState, mut v: tui.View<Msg>) {
         let def_text = if input.default_value.len() > 0 { " default=${input.default_value}" } else { "" }
         let desc_text = if input.description.len() > 0 { " — ${input.description}" } else { "" }
         let line = "${input.name} (${input.input_type}, $req_text$def_text)$desc_text"
-        v.text_untrusted(line, width: .Fill)
+        v.text_untrusted(line, foreground: th.text.foreground, width: .Fill)
         rows_used += 1
         if input.options.len() > 0 && rows_used < 8 {
             let opts = std.text.join(input.options, ", ")
-            v.text_untrusted("    options: $opts", width: .Fill)
+            v.text_untrusted("    options: $opts", foreground: th.quiet.foreground, width: .Fill)
             rows_used += 1
         }
     }
@@ -1992,8 +1995,8 @@ priv fn draw_trigger_form(mut s: GhwState, mut v: tui.View<Msg>) {
         } else if v.is_focused(v.child_id("ref")) {
             s.focused_input = FormField.Ref
         }
-        v.text_untrusted("repo: $repo_name", width: .Fill)
-        v.text_untrusted("workflow: $workflow_text", width: .Fill)
+        v.text_untrusted("repo: $repo_name", foreground: th.text.foreground, width: .Fill)
+        v.text_untrusted("workflow: $workflow_text", foreground: th.text.foreground, width: .Fill)
         v.text_untrusted(available, foreground: th.quiet.foreground, width: .Fill)
         if s.rows >= 27 { v.text("", width: .Fill) }
         v.text("ref (branch/tag; empty = default branch):", foreground: th.quiet.foreground)
@@ -2077,6 +2080,9 @@ priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
     // which is also what makes the `T` key take effect immediately. The
     // root box paints the palette base over the whole screen, so gaps and
     // empty cells take the palette ground instead of the runtime's.
+    // Painting itself uses the runtime theme, so any leaf without an
+    // explicit foreground would fall back to it: always pass `th.*`
+    // foregrounds explicitly (see emit_input_rows).
     let want = s.theme.resolve(v.color_depth())
     v.with_theme(want) { v =>
         let th = v.theme()
@@ -3118,6 +3124,15 @@ pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64, theme: ThemeCh
     if status == 0 { 0 } else { 1 }
 }
 
+/// A window of encoded frame text around `needle`, for asserting the
+/// SGR colour a line was actually painted with.
+priv fn frame_window(ansi: str, needle: str) -> str fails { std.NotFound } {
+    let at = ansi.find(needle)?
+    let start = if at >= 48 { ansi.floor_char_boundary(at - 48) } else { 0 }
+    let end = ansi.floor_char_boundary(std.num.min<u64>(at + 24, ansi.len()))
+    ansi[start..end].clone()
+}
+
 priv fn fake_key(code: u32) -> terminal.Event {
     terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS, key: code, us_key: .Some(code) }
 }
@@ -4099,6 +4114,42 @@ test "palettes stay distinct at reduced colour depths" {
     }
 }
 
+test "trigger form and inputs text follow the palette, not the runtime theme" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        state.workflows = [Workflow { id: 7, name: "CI", path: ".github/workflows/ci.yml", state: "active" }]
+        refresh_wf_cache(mut state)
+        // Solarized Light text is 0x073642; the Dark runtime theme the
+        // test app starts with would paint 0xdee2e7 if a leaf fell back
+        // to the paint-time default foreground.
+        state.theme = ThemeChoice.SolarizedLight
+        state.mode = UiMode.TriggerForm
+        state.ref_input.set_text("dev")
+        state.inputs = [WorkflowInput { name: "env", description: "Where to deploy", required: true, default_value: "prod", input_type: "choice", options: ["prod", "dev"] }]
+        let app = tui.TestApp.new<Msg>(80, 30)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        let repo_window = frame_window(app.ansi_str(), "repo:")?
+        assert repo_window.contains("38;2;7;54;66")
+        assert !repo_window.contains("222;226;231")
+        let wf_window = frame_window(app.ansi_str(), "workflow:")?
+        assert wf_window.contains("38;2;7;54;66")
+        assert !wf_window.contains("222;226;231")
+        // The inputs view lines carry explicit palette colours too.
+        state.mode = UiMode.InputsView
+        state.inputs_title = ".github/workflows/ci.yml"
+        app.draw { mut v => draw_view(mut state, mut v) }
+        let input_window = frame_window(app.ansi_str(), "env (choice")?
+        assert input_window.contains("38;2;7;54;66")
+        assert !input_window.contains("222;226;231")
+        let opts_window = frame_window(app.ansi_str(), "options:")?
+        // Options are quiet text: Solarized Light quiet is 0x50636a.
+        assert opts_window.contains("38;2;80;99;106")
+        assert !opts_window.contains("222;226;231")
+    }
+}
+
 test "theme choice reads the environment and defaults to dark" {
     provide { std.sys.Env.Test } {
         // Env.Test starts empty: no GHW_THEME means dark, never a prompt.
@@ -4279,4 +4330,5 @@ test "tui log footer shows the visible line position" {
         let _ = std.sync.Channel.into_vec(move misc_ch)
     }
 }
+
 
