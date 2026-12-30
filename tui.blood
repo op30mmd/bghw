@@ -43,7 +43,7 @@ pub fn LoadSinks.shared(s: LoadSinks) -> LoadSinks {
 }
 
 /// Which list has keyboard focus in normal mode.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Pane {
     Repos,
     Workflows,
@@ -439,6 +439,172 @@ pub fn ThemeChoice.resolve(choice: ThemeChoice, depth: std.sys.ColorDepth) -> tu
     }
 }
 
+/// The hardware text caret's colour for a palette: its `text` ink.
+/// The caret is the terminal's own cursor (shown by the focused text
+/// input), sitting on the input's `sunken` ground; left unset it keeps
+/// the terminal's cursor colour, which is near-white on typical
+/// Solarized Light setups and so vanishes on that palette's near-white
+/// inputs. `text` clears AAA against `sunken` in every palette (see
+/// the contrast test), so it stays visible on light and dark grounds
+/// alike. Emitted as OSC 12 by [[cursor_color_seq]].
+pub fn ThemeChoice.cursor_color(choice: ThemeChoice) -> u32 {
+    ThemeChoice.palette(choice).text
+}
+
+/// The OSC 12 sequence setting the terminal cursor colour to a palette's
+/// `text` ink, or `""` at mono depth (no colour to set). The terminal's
+/// own colour is restored on exit with OSC 112 (see
+/// `restore_cursor_color`).
+pub fn cursor_color_seq(choice: ThemeChoice, depth: std.sys.ColorDepth) -> str {
+    if depth is .Mono { return "" }
+    let hex = ThemeChoice.cursor_color(choice)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    terminal.write_cursor_color(mut out, ((hex >> 16u32) & 0xffu32).to_u8(), ((hex >> 8u32) & 0xffu32).to_u8(), (hex & 0xffu32).to_u8())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Inner width (cells) of the trigger form's bordered inputs: the
+/// 56-wide modal minus its border (2) and padding (2), minus each
+/// input's own border (2). The viewport metrics on the state (`cols`)
+/// are refreshed by every draw, so this stays exact at any terminal
+/// size; on a terminal narrower than the modal the box hugs the
+/// viewport instead, hence the clamp.
+priv fn form_input_inner_width(s: GhwState) -> u16 {
+    let modal_w: u64 = if s.cols > 56 { 56 } else { std.num.max<u64>(s.cols, 1) }
+    let inner = modal_w.saturating_sub(6)
+    if inner == 0 { 1u16 } else { inner.to_u16() }
+}
+
+/// Inner width (cells) of the panel filter inputs: the panels split
+/// the root row evenly ((cols - root padding 2 - gap 2) / 2), each
+/// panel then loses its border (2) and padding 1/side (2), and the
+/// input loses its own border (2).
+priv fn filter_input_inner_width(s: GhwState) -> u16 {
+    let half = s.cols.saturating_sub(4) / 2
+    let inner = half.saturating_sub(6)
+    if inner == 0 { 1u16 } else { inner.to_u16() }
+}
+
+/// Keeps `state`'s horizontal scroll following its caret at `width`
+/// cells. `text_input_themed` only honours `scroll_x` already on the
+/// state and nothing scrolls on its own (callers sync via
+/// `TextInputState.sync_scroll`), so without this a long value pushes
+/// the hardware caret past the right border, where the painter hides
+/// it. All ghw inputs are single-line, hence view height 1.
+priv fn sync_input_scroll(mut state: tui.TextInputState, width: u16) {
+    state.sync_scroll(width, 1u16)
+}
+
+/// Places `state`'s caret at the grapheme nearest display column `col`
+/// (0-based from the text start), by selecting the empty range there —
+/// single-line inputs only. Returns upward: how far the caret moved,
+/// by comparing `caret()` before/after at the call site.
+priv fn place_caret(col: u64, mut state: tui.TextInputState) {
+    let text = state.text()
+    let pos = 0u64
+    let cur = 0u64
+    while pos < text.len() {
+        if cur >= col { break }
+        let next = std.text.next_grapheme(text, pos)
+        let w = ui.tokens.cluster_width_with(text, pos, next, ui.tokens.WidthMethod.Unicode)
+        if cur + w > col { break }
+        cur += w
+        pos = next
+    }
+    // Drive the caret with Home + counted Right steps: the public
+    // widget API exposes no caret setter, and edits either no-op
+    // (empty range) or land the caret at the edit end. The step count
+    // is the grapheme index of `pos`, bounded by the text length.
+    let steps = 0u64
+    let at = 0u64
+    while at < pos {
+        let next = std.text.next_grapheme(text, at)
+        steps += 1
+        at = next
+    }
+    let _ = state.handle_key(tui.KeyEvent { code: terminal.KEY_HOME, mods: 0, kind: terminal.KEY_PRESS })
+    let n = 0u64
+    while n < steps {
+        let _ = state.handle_key(tui.KeyEvent { code: terminal.KEY_RIGHT, mods: 0, kind: terminal.KEY_PRESS })
+        n += 1
+    }
+}
+
+/// Screen column where the single-line text in `state` starts (its
+/// box's inner-left edge), for the form's inputs. The modal is
+/// centered: left edge = (cols-56)/2, then modal border (1) + padding
+/// (1) + input border (1).
+priv fn form_text_col(s: GhwState) -> u64 {
+    let left = if s.cols > 56 { (s.cols - 56) / 2 } else { 0 }
+    left + 3
+}
+
+/// Screen column where a panel filter's text starts: the panels split
+/// the row ((cols-4)/2, gap 2) after root padding (1); each panel
+/// then has border (1) + padding (1), and the input its border (1).
+priv fn filter_text_col(s: GhwState, pane: Pane) -> u64 {
+    let half = s.cols.saturating_sub(4) / 2
+    let panel_left = match pane {
+        Pane.Repos => 1,
+        Pane.Workflows => 1 + half + 2,
+    }
+    panel_left + 3
+}
+
+/// First content row of a centered modal of `height` rows (the same
+/// centering the overlay layout uses: pinned to the top on short
+/// terminals). Content starts after border + title + divider (3).
+priv fn modal_first_row(s: GhwState, height: u64) -> u64 {
+    let top = if s.rows > height { (s.rows - height) / 2 } else { 0 }
+    top + 3
+}
+
+/// Whether screen column `col` is inside a centered modal `width`
+/// cells wide.
+priv fn modal_contains_col(s: GhwState, width: u64, col: u64) -> bool {
+    if s.cols <= width { return true }
+    let left = (s.cols - width) / 2
+    col >= left && col < left + width
+}
+
+/// Queues `choice`'s cursor colour at truecolour depth (the depth is
+/// re-resolved when the frame is drawn; see [[draw_view]]).
+priv fn queue_cursor_color(choice: ThemeChoice) -> str {
+    cursor_color_seq(choice, .Truecolor)
+}
+
+/// Writes a queued OSC 12 cursor-colour sequence to stdout, but only
+/// when stdout is a terminal (descriptor 1): piped output must never
+/// carry control sequences. `tui_main` provides `std.sys.Stdio` (via
+/// the `http.Client.Host` bundle) for the live run.
+priv fn write_cursor_color_seq(seq: str) needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return }
+    // Best-effort: a failed caret colour must never break the UI.
+    let _wrote = try {
+        std.sys.Stdio.write_out(seq)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = _wrote
+}
+
+/// Restores the terminal's own cursor colour (OSC 112) after ghw set it
+/// with OSC 12. Written when the TUI exits, TTY-gated like the set.
+priv fn restore_cursor_color() needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    terminal.write_cursor_color_reset(mut out)
+    let seq = std.bytes.Bytes.into_str_lossy(move out)
+    let _wrote = try {
+        std.sys.Stdio.write_out(seq)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = _wrote
+}
+
 /// The theme chosen by `$GHW_THEME`, defaulting to dark when it is unset.
 pub fn theme_choice_from_env() -> ThemeChoice needs { std.sys.Env } fails { Failure } {
     match std.sys.Env.var_non_empty("GHW_THEME") {
@@ -522,6 +688,12 @@ pub struct GhwState {
     pub log_job_name: str,
     pub log_step_number: u64,
     pub log_step_name: str,
+    /// OSC 12 cursor colour queued for the next drawn frame ("" = none).
+    pub cursor_color_pending: str,
+    /// Whether this state drives a live terminal (set by `tui_main`). The
+    /// hardware caret colour is only written then; headless test states
+    /// never emit it.
+    pub cursor_color_live: bool,
     pub repo_idx: Vec<u64>,
     pub repo_lower: Vec<str>,
     pub repo_filter_seen: str,
@@ -605,6 +777,8 @@ pub fn GhwState.new(move cfg: Config, move repos: Vec<Repo>, owner_arg: Option<s
         log_job_name: "",
         log_step_number: 0,
         log_step_name: "",
+        cursor_color_pending: "",
+        cursor_color_live: false,
         repo_idx,
         repo_lower,
         repo_filter_seen: "",
@@ -980,6 +1154,109 @@ priv fn branch_zone_row(s: GhwState, row: u64) -> bool {
     let top = trigger_modal_top(s)
     let first_row = top + 11 + if trigger_spaced(s) { 2 } else { 0 }
     row >= first_row && row <= first_row + 2
+}
+
+/// All Normal-mode mouse input (see `on_event_normal`): vertical wheel
+/// moves the list under the pointer, horizontal wheel switches panes,
+/// left click selects/activates, left drag re-selects as it crosses
+/// rows, middle click switches panes (Tab), right click goes back
+/// (Esc semantics: leave filtering, else clear the filter, else the
+/// inactive-pane no-op). While filtering, a left click on the filter
+/// box places the caret instead of selecting behind it.
+priv fn on_mouse_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
+    let (kind, button, col, row) = match ev {
+        .Mouse { kind, button, col, row, .. } => (kind, button, col.to_u64(), row.to_u64()),
+        _ => return tui.Action.None,
+    }
+    if kind == terminal.MOUSE_SCROLL_LEFT || kind == terminal.MOUSE_SCROLL_RIGHT {
+        let rightward = kind == terminal.MOUSE_SCROLL_RIGHT
+        let target: Pane = if rightward { Pane.Workflows } else { Pane.Repos }
+        if s.pane == target { return tui.Action.None }
+        if s.filtering { s.filtering = false }
+        s.pane = target
+        return tui.Action.Redraw
+    }
+    if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+        let delta: i64 = if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { -3 }
+        match pane_at_col(s, col) {
+            Pane.Repos => step_repo(mut s, delta, sinks),
+            Pane.Workflows => step_workflow(mut s, delta),
+        }
+        return tui.Action.Redraw
+    }
+    if kind == terminal.MOUSE_PRESS && button == 2 {
+        // Right button: back (Esc semantics).
+        if s.filtering {
+            clear_pane_filter(mut s, sinks)
+            return tui.Action.Redraw
+        }
+        let active_filter = match s.pane {
+            Pane.Repos => s.repo_filter.text(),
+            Pane.Workflows => s.wf_filter.text(),
+        }
+        if active_filter.len() > 0 {
+            clear_pane_filter(mut s, sinks)
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if kind == terminal.MOUSE_PRESS && button == 1 {
+        // Middle button: switch panes (Tab).
+        if s.filtering { s.filtering = false }
+        s.pane = match s.pane {
+            Pane.Repos => Pane.Workflows,
+            Pane.Workflows => Pane.Repos,
+        }
+        return tui.Action.Redraw
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        if s.filtering && s.pane == pane_at_col(s, col) {
+            let first = pane_first_row(s, s.pane)
+            if row >= first - 3 && row < first {
+                // Inside the filter box: place the caret by column.
+                let text_col = if col >= filter_text_col(s, s.pane) { col - filter_text_col(s, s.pane) } else { 0 }
+                let before = match s.pane {
+                    Pane.Repos => s.repo_filter.caret(),
+                    Pane.Workflows => s.wf_filter.caret(),
+                }
+                match s.pane {
+                    Pane.Repos => place_caret(text_col, mut s.repo_filter),
+                    Pane.Workflows => place_caret(text_col, mut s.wf_filter),
+                }
+                let after = match s.pane {
+                    Pane.Repos => s.repo_filter.caret(),
+                    Pane.Workflows => s.wf_filter.caret(),
+                }
+                return if after != before { tui.Action.Redraw } else { tui.Action.None }
+            }
+        }
+        return on_click_normal(mut s, col, row, sinks)
+    }
+    if kind == terminal.MOUSE_DRAG && button == 0 {
+        // Drag-select: follow the pointer across rows (no activation).
+        let pane = pane_at_col(s, col)
+        if pane != s.pane { return tui.Action.None }
+        let first = pane_first_row(s, pane)
+        if row < first || row >= first + s.visible { return tui.Action.None }
+        match pane {
+            Pane.Repos => {
+                let idx = s.repo_scroll + (row - first)
+                if idx < repo_visible_indices(s).len() && idx != s.repo_sel {
+                    set_repo_sel(mut s, idx, sinks)
+                    return tui.Action.Redraw
+                }
+            },
+            Pane.Workflows => {
+                let idx = s.wf_scroll + (row - first)
+                if idx < wf_visible_indices(s).len() && idx != s.wf_sel {
+                    s.wf_sel = idx
+                    return tui.Action.Redraw
+                }
+            },
+        }
+        return tui.Action.None
+    }
+    tui.Action.None
 }
 
 /// Handles a left press on the main lists: clicking a row focuses its pane
@@ -1607,6 +1884,15 @@ pub fn window_start(scroll: u64, sel: u64, len: u64, visible: u64) -> u64 {
     }
 }
 
+/// Hint for terminal-native text selection. Mouse reporting stays on
+/// for clicks/wheel, so a plain drag goes to ghw; holding Shift hands
+/// the drag back to the terminal (VTE/Ptyxis hardcode this bypass),
+/// after which its usual copy shortcut applies. Shown in Normal mode,
+/// where copyable text (repo names, log lines) is the point.
+priv fn select_hint() -> tui.kit.KeyHint {
+    tui.kit.KeyHint { key: "Shift+drag", label: "select · Ctrl+Shift+C copy" }
+}
+
 priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) -> Vec<tui.kit.KeyHint> {
     if filtering {
         return [
@@ -1644,6 +1930,7 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
         },
         UiMode.LogsView => [
             tui.kit.KeyHint { key: "j/k", label: "scroll" },
+            tui.kit.KeyHint { key: "PgUp/PgDn", label: "page" },
             tui.kit.KeyHint { key: "r", label: "refresh logs" },
             tui.kit.KeyHint { key: "Esc", label: "back" },
         ],
@@ -1657,6 +1944,7 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
                 tui.kit.KeyHint { key: "T", label: "theme" },
                 tui.kit.KeyHint { key: "r", label: "refresh" },
                 tui.kit.KeyHint { key: "q", label: "quit" },
+                select_hint(),
             ],
             Pane.Workflows => [
                 tui.kit.KeyHint { key: "j/k", label: "move" },
@@ -1666,6 +1954,7 @@ priv fn hints_for(mode: UiMode, pane: Pane, filtering: bool, level: RunLevel) ->
                 tui.kit.KeyHint { key: "J", label: "running jobs" },
                 tui.kit.KeyHint { key: "T", label: "theme" },
                 tui.kit.KeyHint { key: "Tab", label: "repos" },
+                select_hint(),
             ],
         },
     }
@@ -1920,10 +2209,13 @@ priv fn emit_log_rows(s: GhwState, mut v: tui.View<Msg>) {
 
 priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
     let th = v.theme()
-    let (title, footer) = match s.run_level {
+    // Keybindings and the error line live only in the full-width
+    // status/hints rows under the panels (see draw_view); the modal
+    // shows just its list and cancel state, never a second copy.
+    let title = match s.run_level {
         RunLevel.Jobs => {
             let suffix = if s.jobs_loading { " — loading…" } else { "" }
-            ("Running jobs — entire account (${s.repos.len()} repos)$suffix".clone(), "j/k move · Enter steps · x cancel run · r refresh · Esc close")
+            "Running jobs — entire account (${s.repos.len()} repos)$suffix".clone()
         },
         RunLevel.Steps => {
             let job_title = match selected_job_idx(s) {
@@ -1934,7 +2226,7 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
                 },
                 .None => "",
             }
-            ("Steps — $job_title".clone(), "j/k move · Enter step logs · x cancel run · r refresh · Esc jobs")
+            "Steps — $job_title".clone()
         },
     }
     tui.kit.modal(mut v, "runs", title, width: .fixed(64), height: .fixed(18), border: .Rounded) { v =>
@@ -1942,16 +2234,12 @@ priv fn draw_runs_view(s: GhwState, mut v: tui.View<Msg>) {
             RunLevel.Jobs => emit_job_rows(s, mut v),
             RunLevel.Steps => emit_step_rows(s, mut v),
         }
-        if s.error.len() > 0 && s.mode is UiMode.RunsView {
-            v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
-        }
         if s.cancel_pending {
             v.text("cancelling run ${s.cancel_run_id}…", foreground: th.accent.foreground, width: .Fill)
         }
         if s.cancel_armed_run != 0 && !s.cancel_pending {
             v.text_untrusted("press x again to cancel run ${s.cancel_armed_run}", foreground: th.warn.foreground, width: .Fill)
         }
-        v.text(footer, foreground: th.faint.foreground)
     }
 }
 
@@ -1964,10 +2252,9 @@ priv fn draw_logs_view(s: GhwState, mut v: tui.View<Msg>) {
     let position = if s.log_lines.len() == 0 { "no lines" } else { "lines ${first + 1}-${end} of ${s.log_lines.len()}".clone() }
     tui.kit.modal(mut v, "logs", title, width: .fixed(72), height: .fixed(18), border: .Rounded) { v =>
         emit_log_rows(s, mut v)
-        if s.error.len() > 0 {
-            v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
-        }
-        v.text("$position · j/k scroll · PgUp/PgDn page · r refresh · Esc back", foreground: th.faint.foreground)
+        // Only the position is modal-local; errors and keybindings
+        // live in the full-width rows below the panels.
+        v.text(position, foreground: th.faint.foreground)
     }
 }
 
@@ -2000,13 +2287,15 @@ priv fn draw_trigger_form(mut s: GhwState, mut v: tui.View<Msg>) {
         v.text_untrusted(available, foreground: th.quiet.foreground, width: .Fill)
         if s.rows >= 27 { v.text("", width: .Fill) }
         v.text("ref (branch/tag; empty = default branch):", foreground: th.quiet.foreground)
-        tui.text_input_themed(mut v, "ref", mut s.ref_input, "main", width: .Fill, height: .fixed(3), border: .Single)
+        sync_input_scroll(mut s.ref_input, form_input_inner_width(s))
+        tui.text_input_themed(mut v, "ref", mut s.ref_input, "main", width: .Fill, height: .fixed(3), border: .Single, border_color: if v.is_focused(v.child_id("ref")) { th.border_focus } else { th.border })
         if s.rows >= 27 { v.text("", width: .Fill) }
         v.text("available branches (Down to pick):", foreground: th.quiet.foreground)
         emit_branch_rows(s, mut v)
         if s.rows >= 27 { v.text("", width: .Fill) }
         v.text("inputs as KEY=VALUE, comma-separated:", foreground: th.quiet.foreground)
-        tui.text_input_themed(mut v, "inputs", mut s.inputs_input, "env=prod", width: .Fill, height: .fixed(3), border: .Single)
+        sync_input_scroll(mut s.inputs_input, form_input_inner_width(s))
+        tui.text_input_themed(mut v, "inputs", mut s.inputs_input, "env=prod", width: .Fill, height: .fixed(3), border: .Single, border_color: if v.is_focused(v.child_id("inputs")) { th.border_focus } else { th.border })
         if s.rows >= 27 { v.text("", width: .Fill) }
         if s.dry_run {
             v.text("dry-run: ON — Enter only prints the request", foreground: th.warn.foreground)
@@ -2016,10 +2305,8 @@ priv fn draw_trigger_form(mut s: GhwState, mut v: tui.View<Msg>) {
         if s.trigger_pending {
             v.text("sending trigger…", foreground: th.accent.foreground)
         }
-        if s.error.len() > 0 {
-            v.text_untrusted("error: ${s.error}", foreground: th.danger.foreground, width: .Fill)
-        }
-        v.text("Tab field · Enter send · Ctrl-T dry-run · Esc cancel", foreground: th.faint.foreground)
+        // Errors and keybindings are shown once, full-width below the
+        // panels (see draw_view / hints_for); never duplicated here.
     }
 }
 
@@ -2027,11 +2314,10 @@ priv fn draw_inputs_view(s: GhwState, mut v: tui.View<Msg>) {
     let title = if s.inputs_title.len() > 0 { "Inputs — ${s.inputs_title}" } else { "Inputs" }
     tui.kit.modal(mut v, "inputs", title, width: .fixed(56), height: .fixed(12), border: .Rounded) { v =>
         emit_input_rows(s, mut v)
-        v.text("j/k scroll · Esc close", foreground: v.theme().faint.foreground)
     }
 }
 
-priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
+priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) needs { std.sys.Stdio } {
     s.cols = v.width().to_u64()
     let h = v.height().to_u64()
     s.rows = h
@@ -2083,6 +2369,18 @@ priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
     // Painting itself uses the runtime theme, so any leaf without an
     // explicit foreground would fall back to it: always pass `th.*`
     // foregrounds explicitly (see emit_input_rows).
+    // Emit a queued OSC 12 cursor colour once, on this frame's thread,
+    // so the terminal's text caret matches the palette (the runtime
+    // never sets it, leaving the terminal default — near-white, hence
+    // invisible on Solarized Light's `sunken` input ground). Live runs
+    // only: headless states keep the sequence out of captured frames.
+    if s.cursor_color_live && s.cursor_color_pending.len() > 0 {
+        let seq = cursor_color_seq(s.theme, v.color_depth())
+        s.cursor_color_pending = ""
+        if seq.len() > 0 {
+            write_cursor_color_seq(seq)
+        }
+    }
     let want = s.theme.resolve(v.color_depth())
     v.with_theme(want) { v =>
         let th = v.theme()
@@ -2091,13 +2389,15 @@ priv fn draw_view(mut s: GhwState, mut v: tui.View<Msg>) {
             v.row(width: .Fill, height: .Fill, gap: 2) { v =>
                 tui.kit.panel(mut v, "repos", repos_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
                     if s.filtering && s.pane is .Repos {
-                        tui.text_input_themed(mut v, "repo-filter", mut s.repo_filter, "filter repos…", width: .Fill, height: .fixed(3), border: .Single)
+                        sync_input_scroll(mut s.repo_filter, filter_input_inner_width(s))
+                        tui.text_input_themed(mut v, "repo-filter", mut s.repo_filter, "filter repos…", width: .Fill, height: .fixed(3), border: .Single, border_color: if v.is_focused(v.child_id("repo-filter")) { th.border_focus } else { th.border })
                     }
                     emit_repo_rows(s, repo_indices, mut v)
                 }
                 tui.kit.panel(mut v, "workflows", workflows_title, width: .FillWeight(1), height: .Fill, border: .Single) { v =>
                     if s.filtering && s.pane is .Workflows {
-                        tui.text_input_themed(mut v, "wf-filter", mut s.wf_filter, "filter workflows…", width: .Fill, height: .fixed(3), border: .Single)
+                        sync_input_scroll(mut s.wf_filter, filter_input_inner_width(s))
+                        tui.text_input_themed(mut v, "wf-filter", mut s.wf_filter, "filter workflows…", width: .Fill, height: .fixed(3), border: .Single, border_color: if v.is_focused(v.child_id("wf-filter")) { th.border_focus } else { th.border })
                     }
                     emit_workflow_rows(s, wf_indices, mut v)
                 }
@@ -2488,19 +2788,8 @@ priv fn clear_pane_filter(mut s: GhwState, sinks: LoadSinks) {
 
 priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
     match ev {
-        .Mouse { kind, button, col, row, .. } => {
-            if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
-                let delta: i64 = if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { -3 }
-                match pane_at_col(s, col.to_u64()) {
-                    Pane.Repos => step_repo(mut s, delta, sinks),
-                    Pane.Workflows => step_workflow(mut s, delta),
-                }
-                return tui.Action.Redraw
-            }
-            if kind == terminal.MOUSE_PRESS && button == 0 {
-                return on_click_normal(mut s, col.to_u64(), row.to_u64(), sinks)
-            }
-            return tui.Action.None
+        .Mouse { .. } => {
+            return on_mouse_normal(mut s, ev, sinks)
         },
         _ => (),
     }
@@ -2527,9 +2816,21 @@ priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -
             .None => Option.None,
         }
         let key = tui.KeyEvent { code, mods, kind }
+        // Caret-only moves (arrows/Home/End) report InputAction.None from
+        // the input widget, but the hardware caret sits in the input box:
+        // without a redraw request the move is not painted until some
+        // later event dirties the frame, so held-key repeats crawl.
+        let caret_before = match s.pane {
+            Pane.Repos => s.repo_filter.caret(),
+            Pane.Workflows => s.wf_filter.caret(),
+        }
         let action = match s.pane {
             Pane.Repos => s.repo_filter.handle_key(key),
             Pane.Workflows => s.wf_filter.handle_key(key),
+        }
+        let caret_after = match s.pane {
+            Pane.Repos => s.repo_filter.caret(),
+            Pane.Workflows => s.wf_filter.caret(),
         }
         match action {
             tui.InputAction.Changed => {
@@ -2547,7 +2848,7 @@ priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -
                 clear_pane_filter(mut s, sinks)
                 tui.Action.Redraw
             },
-            tui.InputAction.None => tui.Action.None,
+            tui.InputAction.None => if caret_after != caret_before { tui.Action.Redraw } else { tui.Action.None },
         }
     } else if presses('q', ev) {
         tui.Action.Quit
@@ -2639,6 +2940,8 @@ priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -
     } else if presses('T', ev) {
         s.theme = s.theme.next()
         s.status = "theme: ${s.theme.label()}"
+        // Keep the terminal's text caret matched to the new palette.
+        s.cursor_color_pending = queue_cursor_color(s.theme)
         tui.Action.Redraw
     } else if presses('r', ev) {
         refresh_repos(mut s, sinks)
@@ -2665,8 +2968,51 @@ priv fn on_event_normal(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -
 priv fn on_event_form(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
     // A click on a field moves the runtime's focus to that field; keep the
     // app's active field in sync or typing lands in the other field.
+    // Wheel over the branch picker steps it; wheel elsewhere moves
+    // between fields. Right click cancels (Esc). A click inside a text
+    // box also places its caret.
     match ev {
         .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_PRESS && button == 2 {
+                cancel_trigger(mut s)
+                s.mode = UiMode.Normal
+                s.error = ""
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+                let down = kind == terminal.MOUSE_SCROLL_DOWN
+                if branch_zone_row(s, row.to_u64()) {
+                    step_branch(mut s, if down { 1 } else { -1 })
+                } else {
+                    match s.field {
+                        FormField.Ref => {
+                            if s.branches.len() > 0 {
+                                s.field = FormField.Branches
+                            } else {
+                                s.field = FormField.Inputs
+                            }
+                        },
+                        FormField.Branches => {
+                            if down {
+                                step_branch(mut s, 1)
+                            } else {
+                                step_branch(mut s, -1)
+                            }
+                        },
+                        FormField.Inputs => {
+                            if !down {
+                                if s.branches.len() > 0 {
+                                    s.field = FormField.Branches
+                                    step_branch(mut s, -1)
+                                } else {
+                                    s.field = FormField.Ref
+                                }
+                            }
+                        },
+                    }
+                }
+                return tui.Action.Redraw
+            }
             if kind == terminal.MOUSE_PRESS && button == 0 {
                 match branch_row_at(s, col.to_u64(), row.to_u64()) {
                     .Some(idx) => {
@@ -2681,6 +3027,13 @@ priv fn on_event_form(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
                         let blank_picker_row = (field is .Branches) && branch_zone_row(s, row.to_u64()) && branch_row_at(s, col.to_u64(), row.to_u64()) is .None
                         if !blank_picker_row {
                             s.field = field
+                            // Clicking inside a text box places its caret.
+                            let text_col = if col.to_u64() >= form_text_col(s) { col.to_u64() - form_text_col(s) } else { 0 }
+                            match field {
+                                FormField.Ref => place_caret(text_col, mut s.ref_input),
+                                FormField.Inputs => place_caret(text_col, mut s.inputs_input),
+                                FormField.Branches => (),
+                            }
                         }
                         return tui.Action.Redraw
                     },
@@ -2763,6 +3116,14 @@ priv fn on_event_form(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
         return tui.Action.Redraw
     }
     let key = tui.KeyEvent { code, mods, kind }
+    // As in the filter path: caret-only moves report InputAction.None
+    // but must still redraw or the hardware caret lags a frame behind
+    // every held-key repeat.
+    let caret_before = match s.field {
+        FormField.Ref => s.ref_input.caret(),
+        FormField.Inputs => s.inputs_input.caret(),
+        FormField.Branches => 0u64,
+    }
     let action = match s.field {
         FormField.Ref => s.ref_input.handle_key(key),
         FormField.Inputs => s.inputs_input.handle_key(key),
@@ -2778,6 +3139,11 @@ priv fn on_event_form(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
             }
         },
     }
+    let caret_after = match s.field {
+        FormField.Ref => s.ref_input.caret(),
+        FormField.Inputs => s.inputs_input.caret(),
+        FormField.Branches => 0u64,
+    }
     match action {
         tui.InputAction.Submit => {
             submit_trigger(mut s, sinks)
@@ -2789,13 +3155,13 @@ priv fn on_event_form(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
             s.mode = UiMode.Normal
             tui.Action.Redraw
         },
-        tui.InputAction.None => tui.Action.None,
+        tui.InputAction.None => if caret_after != caret_before { tui.Action.Redraw } else { tui.Action.None },
     }
 }
 
 priv fn on_event_inputs_view(mut s: GhwState, ev: terminal.Event) -> tui.Action {
     match ev {
-        .Mouse { kind, .. } => {
+        .Mouse { kind, button, .. } => {
             if kind == terminal.MOUSE_SCROLL_DOWN {
                 let next = s.inputs_scroll + 3
                 s.inputs_scroll = if next < s.inputs.len() { next } else if s.inputs.len() == 0 { 0 } else { s.inputs.len() - 1 }
@@ -2803,6 +3169,11 @@ priv fn on_event_inputs_view(mut s: GhwState, ev: terminal.Event) -> tui.Action 
             }
             if kind == terminal.MOUSE_SCROLL_UP {
                 s.inputs_scroll = if s.inputs_scroll >= 3 { s.inputs_scroll - 3 } else { 0 }
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_PRESS && (button == 0 || button == 2) {
+                // Click (either button) closes, like Esc.
+                s.mode = UiMode.Normal
                 return tui.Action.Redraw
             }
             return tui.Action.None
@@ -2873,14 +3244,127 @@ priv fn open_selected_step_logs(mut s: GhwState, sinks: LoadSinks) {
     request_step_logs(mut s, sinks, job_id, job_name, step.number, step.name.clone(), step.status == "completed")
 }
 
-priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
-    match ev {
-        .Mouse { kind, .. } => {
-            if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
-                step_runs_list(mut s, if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { -3 })
+/// All Runs-view mouse input: wheel and left-drag move the selection,
+/// left click selects (a second click on the selected row drills in:
+/// Jobs → Steps, Steps → that step's logs), right click goes back
+/// (Esc semantics). Rows are the modal's 10-row windows starting 3
+/// rows below its top edge; clicks outside the modal do nothing.
+priv fn on_mouse_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
+    let (kind, button, col, row) = match ev {
+        .Mouse { kind, button, col, row, .. } => (kind, button, col.to_u64(), row.to_u64()),
+        _ => return tui.Action.None,
+    }
+    if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+        step_runs_list(mut s, if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { -3 })
+        return tui.Action.Redraw
+    }
+    if kind == terminal.MOUSE_PRESS && button == 2 {
+        s.error = ""
+        s.cancel_armed_run = 0
+        match s.run_level {
+            RunLevel.Steps => s.run_level = RunLevel.Jobs,
+            RunLevel.Jobs => s.mode = UiMode.Normal,
+        }
+        return tui.Action.Redraw
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        return on_click_runs(mut s, col, row, sinks)
+    }
+    if kind == terminal.MOUSE_DRAG && button == 0 {
+        return on_drag_runs(mut s, col, row)
+    }
+    tui.Action.None
+}
+
+priv fn runs_row_at(s: GhwState, col: u64, row: u64) -> Option<u64> {
+    if !modal_contains_col(s, 64, col) { return .None }
+    let first = modal_first_row(s, 18)
+    if row < first || row >= first + 10 { return .None }
+    match s.run_level {
+        RunLevel.Jobs => {
+            let start = window_start(s.job_scroll, s.job_sel, s.jobs.len(), 10)
+            let idx = start + (row - first)
+            if idx < s.jobs.len() { .Some(idx) } else { .None }
+        },
+        RunLevel.Steps => {
+            let ji = match selected_job_idx(s) {
+                .Some(i) => i,
+                .None => return .None,
+            }
+            let steps = s.jobs[ji].steps.clone()
+            let start = window_start(s.step_scroll, s.step_sel, steps.len(), 10)
+            let idx = start + (row - first)
+            if idx < steps.len() { .Some(idx) } else { .None }
+        },
+    }
+}
+
+priv fn on_click_runs(mut s: GhwState, col: u64, row: u64, sinks: LoadSinks) -> tui.Action {
+    let idx = match runs_row_at(s, col, row) {
+        .Some(i) => i,
+        .None => return tui.Action.None,
+    }
+    match s.run_level {
+        RunLevel.Jobs => {
+            let was_selected = idx == s.job_sel
+            s.cancel_armed_run = 0
+            s.job_sel = idx
+            s.step_sel = 0
+            s.step_scroll = 0
+            if was_selected {
+                match selected_job_idx(s) {
+                    .Some(_) => {
+                        s.run_level = RunLevel.Steps
+                        s.step_sel = 0
+                        s.step_scroll = 0
+                    },
+                    .None => s.error = "no job selected",
+                }
+            }
+            tui.Action.Redraw
+        },
+        RunLevel.Steps => {
+            let was_selected = idx == s.step_sel
+            s.cancel_armed_run = 0
+            s.step_sel = idx
+            if was_selected {
+                open_selected_step_logs(mut s, sinks)
+            }
+            tui.Action.Redraw
+        },
+    }
+}
+
+priv fn on_drag_runs(mut s: GhwState, col: u64, row: u64) -> tui.Action {
+    let idx = match runs_row_at(s, col, row) {
+        .Some(i) => i,
+        .None => return tui.Action.None,
+    }
+    match s.run_level {
+        RunLevel.Jobs => {
+            if idx != s.job_sel {
+                s.cancel_armed_run = 0
+                s.job_sel = idx
+                s.step_sel = 0
+                s.step_scroll = 0
                 return tui.Action.Redraw
             }
-            return tui.Action.None
+        },
+        RunLevel.Steps => {
+            if idx != s.step_sel {
+                s.cancel_armed_run = 0
+                s.step_sel = idx
+                return tui.Action.Redraw
+            }
+        },
+    }
+    tui.Action.None
+}
+
+priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
+    match ev {
+        .Mouse { .. } => {
+            return on_mouse_runs(mut s, ev, sinks)
         },
         _ => (),
     }
@@ -2981,7 +3465,7 @@ priv fn on_event_runs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
 
 priv fn on_event_logs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> tui.Action {
     match ev {
-        .Mouse { kind, .. } => {
+        .Mouse { kind, button, .. } => {
             if kind == terminal.MOUSE_SCROLL_DOWN {
                 let max_scroll = log_max_scroll(s)
                 let next = s.log_scroll + 3
@@ -2990,6 +3474,13 @@ priv fn on_event_logs(mut s: GhwState, ev: terminal.Event, sinks: LoadSinks) -> 
             }
             if kind == terminal.MOUSE_SCROLL_UP {
                 s.log_scroll = if s.log_scroll >= 3 { s.log_scroll - 3 } else { 0 }
+                return tui.Action.Redraw
+            }
+            if kind == terminal.MOUSE_PRESS && (button == 0 || button == 2) {
+                // Click (either button) goes back to the step list.
+                s.mode = UiMode.RunsView
+                s.run_level = RunLevel.Steps
+                s.error = ""
                 return tui.Action.Redraw
             }
             return tui.Action.None
@@ -3059,14 +3550,27 @@ priv fn on_event(mut s: GhwState, ev: terminal.Event, _rx: [u8], sinks: LoadSink
 
 /// Runs the full-screen terminal UI. Returns a process exit code.
 /// The caller (a program root) provides `http.Client.Host` and the terminal host layers.
-pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64, theme: ThemeChoice) -> u8 needs { http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64, theme: ThemeChoice) -> u8 needs { http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio } {
     let worker_cfg = cfg.clone()
     let misc_cfg = cfg.clone()
     let misc_owner = owner.clone()
     let state = GhwState.new(move cfg, [], owner, limit)
     state.theme = theme
+    // Arm the hardware-caret colour for the first frame (re-queued on
+    // every `T` cycle); `draw_view` emits it once, on the frame thread.
+    state.cursor_color_live = true
+    state.cursor_color_pending = queue_cursor_color(theme)
     let config = tui.RunConfig { title: "ghw", mouse: true }
-    let rt = tui.Runtime.new<Msg>(80, 24, theme.tokens(), terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<Msg>(80, 24, theme.tokens(), caps.clone(), config)
+    // Seed the runtime (paint-time) theme with the chosen palette, not
+    // the built-in dark/light default for its mode: the painter derives
+    // the focused input border from `rt.theme.border_focus`, so without
+    // this every palette's focused frame would paint Dark's red accent.
+    // (`T` cycles repaint via the draw-time theme swap; the runtime
+    // theme is only re-seeded here at startup because `tui.run` owns
+    // the runtime and exposes no mid-run theme hook.)
+    rt.set_theme(theme.resolve(caps.color))
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(64)
@@ -3114,6 +3618,9 @@ pub fn tui_main(move cfg: Config, owner: Option<str>, limit: u64, theme: ThemeCh
         std.tasks.Task.cancel(move timer)
         run_status
     }
+    // The host has closed (alt-screen left, raw mode restored); hand the
+    // terminal its own cursor colour back.
+    restore_cursor_color()
     std.sync.Sink.release(move sinks.workflows)
     std.sync.Sink.release(move sinks.misc)
     std.sync.Sink.release(move update_sinks.workflows)
@@ -3143,6 +3650,10 @@ priv fn fake_wheel(kind: u8) -> terminal.Event {
 
 priv fn fake_click(col: u32, row: u32) -> terminal.Event {
     terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col, row, mods: 0 }
+}
+
+priv fn fake_mouse(kind: u8, button: u8, col: u32, row: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind, button, col, row, mods: 0 }
 }
 
 /// Test stand-in for the background loader task: coalesces queued requests to
@@ -3186,7 +3697,7 @@ test "window_start keeps the selection visible" {
 }
 
 test "tui main lists keep their last rows on screen" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let repos: Vec<Repo> = []
         let workflows: Vec<Workflow> = []
         for i in 0..30u64 {
@@ -3219,7 +3730,7 @@ test "parses comma-separated form inputs" {
 }
 
 test "tui draws repos and workflows and navigates" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"html_url\":\"https://github.com/anomalyco/blood\",\"description\":\"fast\",\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":true,\"default_branch\":\"main\"}]")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/workflows", 200, "{\"total_count\":0,\"workflows\":[]}")
@@ -3279,7 +3790,7 @@ test "tui draws repos and workflows and navigates" {
 }
 
 test "tui mouse clicks and wheel act on the panel under the pointer" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"html_url\":\"https://github.com/anomalyco/blood\",\"description\":\"fast\",\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":true,\"default_branch\":\"main\"}]")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
         let cfg = Config { base: "https://api.github.com", token: "" }
@@ -3324,8 +3835,237 @@ test "tui mouse clicks and wheel act on the panel under the pointer" {
     }
 }
 
+test "normal mode mouse: middle, right, horizontal wheel, drag, caret" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repos: Vec<Repo> = []
+        for i in 0..5u64 {
+            repos.push(Repo { full_name: "anomalyco/repo${i}", name: "repo${i}", default_branch: "main", is_private: false, html_url: "", description: .None })
+        }
+        let state = GhwState.new(move cfg, move repos, .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert state.pane is Pane.Repos
+        // Middle click switches panes (Tab); again switches back.
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_PRESS, 1, 10, 8), [], sinks)
+        assert state.pane is Pane.Workflows
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_PRESS, 1, 10, 8), [], sinks)
+        assert state.pane is Pane.Repos
+        // Horizontal wheel right switches to Workflows; left back.
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_SCROLL_RIGHT, 0, 10, 8), [], sinks)
+        assert state.pane is Pane.Workflows
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_SCROLL_LEFT, 0, 10, 8), [], sinks)
+        assert state.pane is Pane.Repos
+        // Left drag across repo rows re-selects without activating.
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_DRAG, 0, 10, 8), [], sinks)
+        assert state.repo_sel == 2
+        assert state.pane is Pane.Repos
+        // Right click with a filter set clears it (Esc semantics).
+        state.filtering = true
+        state.repo_filter.set_text("repo1")
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_PRESS, 2, 10, 8), [], sinks)
+        assert !state.filtering && state.repo_filter.text().len() == 0
+        // Right click with nothing to clear is a no-op.
+        let noop = on_event(mut state, fake_mouse(terminal.MOUSE_PRESS, 2, 10, 8), [], sinks)
+        assert noop is tui.Action.None
+        // While filtering, clicking the filter box places the caret.
+        state.filtering = true
+        state.repo_filter.set_text("abcd")
+        let before = state.repo_filter.caret()
+        assert before == 4
+        let placed = on_event(mut state, fake_click(7, 7), [], sinks)
+        assert state.repo_filter.caret() == 3
+        assert placed is tui.Action.Redraw
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "trigger form mouse: wheel, right-click cancel, caret placement" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        state.mode = UiMode.TriggerForm
+        state.field = FormField.Ref
+        state.ref_input.set_text("mainbranch")
+        state.branches = [
+            Branch { name: "main", protected: false },
+            Branch { name: "dev", protected: true },
+            Branch { name: "feature-x", protected: false },
+        ]
+        let app = tui.TestApp.new<Msg>(80, 30)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        // Click inside the ref box (row 10) places the caret at col 3.
+        let _ = on_event(mut state, fake_click(18, 10), [], sinks)
+        assert state.ref_input.caret() == 3
+        assert state.field is FormField.Ref
+        // Wheel down over the branch picker steps it and copies to ref.
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_SCROLL_DOWN, 0, 40, 14), [], sinks)
+        assert state.branch_sel == 1 && state.ref_input.text() == "dev"
+        // Wheel down elsewhere from Ref enters the picker.
+        state.field = FormField.Ref
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_SCROLL_DOWN, 0, 40, 5), [], sinks)
+        assert state.field is FormField.Branches
+        // Right click cancels back to Normal.
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_PRESS, 2, 40, 5), [], sinks)
+        assert state.mode is UiMode.Normal
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "runs and logs mouse: click select, drill, right-click back" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, [], .None, 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let steps: Vec<Step> = [Step { number: 1, name: "s1", status: "completed", conclusion: "success", started_at: "", completed_at: "" }, Step { number: 2, name: "s2", status: "completed", conclusion: "success", started_at: "", completed_at: "" }]
+        state.jobs = [
+            Job { id: 99, run_id: 55, name: "build", status: "in_progress", conclusion: "", html_url: "", steps: steps.clone(), repo_full_name: "anomalyco/blood" },
+            Job { id: 100, run_id: 55, name: "test", status: "in_progress", conclusion: "", html_url: "", steps: steps.clone(), repo_full_name: "anomalyco/blood" },
+        ]
+        state.mode = UiMode.RunsView
+        state.run_level = RunLevel.Jobs
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        // Modal 64x18 centered: top=(24-18)/2=3, first row=6. Click row 7 -> job 1.
+        let _ = on_event(mut state, fake_click(40, 7), [], sinks)
+        assert state.job_sel == 1 && state.run_level is RunLevel.Jobs
+        // Clicking the selected job again drills into its steps.
+        let _ = on_event(mut state, fake_click(40, 7), [], sinks)
+        assert state.run_level is RunLevel.Steps
+        // Drag across step rows re-selects; click selects step 1.
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_DRAG, 0, 40, 7), [], sinks)
+        assert state.step_sel == 1
+        // Clicking the selected step opens its logs.
+        let _ = on_event(mut state, fake_click(40, 7), [], sinks)
+        assert state.mode is UiMode.LogsView && state.log_step_number == 2
+        // Click in Logs goes back to Steps; right click there goes to Jobs.
+        let _ = on_event(mut state, fake_click(40, 7), [], sinks)
+        assert state.mode is UiMode.RunsView && state.run_level is RunLevel.Steps
+        let _ = on_event(mut state, fake_mouse(terminal.MOUSE_PRESS, 2, 40, 7), [], sinks)
+        assert state.run_level is RunLevel.Jobs
+        // Click outside the modal (col 2) does nothing.
+        let noop = on_event(mut state, fake_click(2, 7), [], sinks)
+        assert noop is tui.Action.None && state.job_sel == 1
+        // Inputs view: any click closes.
+        state.mode = UiMode.InputsView
+        let _ = on_event(mut state, fake_click(40, 7), [], sinks)
+        assert state.mode is UiMode.Normal
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+/// Occurrences of `needle` in `haystack` (parts minus one).
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.len() == 0 { return 0 }
+    let parts = std.text.split(haystack, needle)
+    if parts.len() == 0 { 0 } else { parts.len() - 1 }
+}
+
+test "modals show errors and hints once, in the full-width rows" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let state = GhwState.new(move cfg, [], .None, 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        let app = tui.TestApp.new<Msg>(120, 30)
+        // Each modal with an error set: the error text and a modal
+        // keybinding each appear exactly once (status/hints below the
+        // panels), never again inside the modal.
+        state.error = "probe-modal-error"
+        state.mode = UiMode.RunsView
+        state.run_level = RunLevel.Jobs
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert count_occurrences(app.text(), "probe-modal-error") == 1
+        assert count_occurrences(app.text(), "cancel run") == 1
+        state.mode = UiMode.LogsView
+        state.log_lines = ["one", "two"]
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert count_occurrences(app.text(), "probe-modal-error") == 1
+        assert count_occurrences(app.text(), "refresh logs") == 1
+        assert app.contains("lines 1-2 of 2")
+        state.mode = UiMode.TriggerForm
+        state.field = FormField.Ref
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert count_occurrences(app.text(), "probe-modal-error") == 1
+        assert count_occurrences(app.text(), "Ctrl-T") == 1
+        state.mode = UiMode.InputsView
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert count_occurrences(app.text(), "probe-modal-error") == 1
+        assert count_occurrences(app.text(), "scroll") == 1
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "focused input border follows the palette accent" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        // Mirror tui_main: the runtime theme is seeded from the palette,
+        // because the painter derives the focused border from it (an
+        // explicit border_color alone is overridden for full borders).
+        for choice in [ThemeChoice.TokyoNight, ThemeChoice.SolarizedLight] {
+            let state = GhwState.new(move cfg.clone(), [repo.clone()], .Some("anomalyco"), 0)
+            state.workflows = [Workflow { id: 7, name: "CI", path: ".github/workflows/ci.yml", state: "active" }]
+            refresh_wf_cache(mut state)
+            state.theme = choice
+            state.mode = UiMode.TriggerForm
+            state.field = FormField.Ref
+            state.ref_input.set_text("dev")
+            let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+            let app = tui.TestApp.new<Msg>(80, 30)
+            app.rt.set_theme(choice.resolve(caps.color))
+            app.draw { mut v => draw_view(mut state, mut v) }
+            let ansi = app.ansi_str()
+            let dark_accent = ThemeChoice.Dark.palette().accent
+            let dark_rgb = "${(dark_accent >> 16u32) & 0xffu32};${(dark_accent >> 8u32) & 0xffu32};${dark_accent & 0xffu32}"
+            let pal = choice.palette()
+            let pal_rgb = "${(pal.accent >> 16u32) & 0xffu32};${(pal.accent >> 8u32) & 0xffu32};${pal.accent & 0xffu32}"
+            // frame_window clips to 48 bytes before the corner, which
+            // can split the SGR sequence at the row start; search a
+            // window around the corner glyph itself instead.
+            let at = ansi.find("┌")?
+            let lo = if at >= 96 { ansi.floor_char_boundary(at - 96) } else { 0 }
+            let hi = ansi.floor_char_boundary(std.num.min<u64>(at + 96, ansi.len()))
+            let border = ansi[lo..hi].clone()
+            assert border.contains(pal_rgb)
+            assert !border.contains(dark_rgb)
+        }
+        // Dark itself: the focused border legitimately is the red accent.
+        let dark_state = GhwState.new(move cfg.clone(), [repo.clone()], .Some("anomalyco"), 0)
+        dark_state.mode = UiMode.TriggerForm
+        dark_state.field = FormField.Ref
+        dark_state.ref_input.set_text("dev")
+        let dapp = tui.TestApp.new<Msg>(80, 30)
+        dapp.draw { mut v => draw_view(mut dark_state, mut v) }
+        let dborder = frame_window(dapp.ansi_str(), "┌──────────────────────────────────────────────────")?
+        assert dborder.contains("232;96;91")
+    }
+}
+
 test "tui trigger form sends inputs" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"dev\"}]")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        required: true\n        options: [prod, dev]\n")
@@ -3375,7 +4115,7 @@ test "tui trigger form sends inputs" {
 }
 
 test "tui trigger form opens cleanly for a workflow without workflow_dispatch" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":200633595,\"name\":\"Build and Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/release.yml", 200, "name: Build and Release\n\non:\n  push:\n    branches:\n      - main\n\njobs:\n  build:\n    runs-on: ubuntu-latest\n")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/branches", 200, "[]")
@@ -3414,7 +4154,7 @@ test "tui trigger form opens cleanly for a workflow without workflow_dispatch" {
 }
 
 test "tui trigger form typing follows the clicked field" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch: # manual run\n    inputs:\n      branch: # the branch\n        description: Branch to run\n        required: true\n        type: string\n")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/branches", 200, "[{\"name\":\"dev\",\"protected\":false},{\"name\":\"main\",\"protected\":false},{\"name\":\"feature-x\",\"protected\":true}]")
@@ -3492,7 +4232,7 @@ test "tui trigger form typing follows the clicked field" {
 }
 
 test "tui inputs view loads workflow inputs" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        description: Where to deploy\n        type: choice\n        required: true\n        options: [prod, dev]\n")
         let cfg = Config { base: "https://api.github.com", token: "" }
@@ -3521,7 +4261,7 @@ test "tui inputs view loads workflow inputs" {
 }
 
 test "tui filter narrows repos and preserves selection" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":false,\"default_branch\":\"main\"},{\"name\":\"apple\",\"full_name\":\"anomalyco/apple\",\"private\":false,\"default_branch\":\"main\"}]")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/apple/actions/workflows", 200, "{\"total_count\":1,\"workflows\":[{\"id\":9,\"name\":\"Apple CI\",\"path\":\".github/workflows/apple.yml\",\"state\":\"active\"}]}")
@@ -3560,8 +4300,122 @@ test "tui filter narrows repos and preserves selection" {
     }
 }
 
+test "caret moves redraw immediately in the form and the filter" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        // Trigger form: arrows/Home/End move the caret without editing,
+        // so handle_key reports None — the app must still redraw or the
+        // hardware caret lags behind held-key repeats.
+        state.mode = UiMode.TriggerForm
+        state.field = FormField.Ref
+        state.ref_input.set_text("mainbrach")
+        assert state.ref_input.caret() == 9
+        let left = on_event(mut state, fake_key(terminal.KEY_LEFT), [], sinks)
+        assert state.ref_input.caret() == 8
+        assert left is tui.Action.Redraw
+        let left2 = on_event(mut state, fake_key(terminal.KEY_LEFT), [], sinks)
+        assert state.ref_input.caret() == 7
+        assert left2 is tui.Action.Redraw
+        let right = on_event(mut state, fake_key(terminal.KEY_RIGHT), [], sinks)
+        assert state.ref_input.caret() == 8
+        assert right is tui.Action.Redraw
+        // A held key repeats: KEY_REPEAT moves (and redraws) the same way.
+        let rep_ev = terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0, kind: terminal.KEY_REPEAT, key: terminal.KEY_LEFT, us_key: .Some(terminal.KEY_LEFT) }
+        let rep = on_event(mut state, rep_ev, [], sinks)
+        assert state.ref_input.caret() == 7
+        assert rep is tui.Action.Redraw
+        // At the boundary the caret cannot move: no redraw churn.
+        let _home = on_event(mut state, fake_key(terminal.KEY_HOME), [], sinks)
+        assert state.ref_input.caret() == 0
+        let stuck = on_event(mut state, fake_key(terminal.KEY_LEFT), [], sinks)
+        assert state.ref_input.caret() == 0
+        assert stuck is tui.Action.None
+        let _end = on_event(mut state, fake_key(terminal.KEY_END), [], sinks)
+        assert state.ref_input.caret() == 9
+        // Filter inputs take the same path.
+        let filtered = GhwState.new(Config { base: "https://api.github.com", token: "" }, [], .None, 0)
+        filtered.filtering = true
+        filtered.pane = Pane.Repos
+        filtered.repo_filter.set_text("abcd")
+        let fleft = on_event(mut filtered, fake_key(terminal.KEY_LEFT), [], sinks)
+        assert filtered.repo_filter.caret() == 3
+        assert filtered.repo_filter.text() == "abcd"
+        assert fleft is tui.Action.Redraw
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "long input keeps the caret inside the box" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let cfg = Config { base: "https://api.github.com", token: "" }
+        let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
+        let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
+        let work_ch = std.sync.Channel.new<LoadRequest>(16)
+        let misc_ch = std.sync.Channel.new<MiscRequest>(16)
+        let sinks = LoadSinks { workflows: work_ch.sink(), misc: misc_ch.sink() }
+        // Trigger-form inputs: a 70-char value in the 50-cell inner box
+        // must scroll so the hardware caret stays visible inside it.
+        state.mode = UiMode.TriggerForm
+        state.field = FormField.Ref
+        state.ref_input.set_text("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+        let app = tui.TestApp.new<Msg>(80, 30)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_col < 66u64 && app.rt.grid.cursor_row == 10u64
+        assert app.ansi_str().contains("[?25h")
+        // Moving left keeps it visible; Home reveals the start again.
+        let _a = on_event(mut state, fake_key(terminal.KEY_LEFT), [], sinks)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_col < 66u64
+        let _h = on_event(mut state, fake_key(terminal.KEY_HOME), [], sinks)
+        app.draw { mut v => draw_view(mut state, mut v) }
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_col < 66u64
+        // Filter inputs: a 40-char filter in the 32-cell panel box.
+        let filtered = GhwState.new(Config { base: "https://api.github.com", token: "" }, [], .None, 0)
+        filtered.filtering = true
+        filtered.pane = Pane.Repos
+        filtered.repo_filter.set_text("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+        let fapp = tui.TestApp.new<Msg>(80, 30)
+        fapp.draw { mut v => draw_view(mut filtered, mut v) }
+        assert fapp.rt.grid.cursor_visible
+        assert fapp.rt.grid.cursor_col < 40u64
+        assert fapp.ansi_str().contains("[?25h")
+        std.sync.Sink.release(move sinks.workflows)
+        std.sync.Sink.release(move sinks.misc)
+        let _ = std.sync.Channel.into_vec(move work_ch)
+        let _ = std.sync.Channel.into_vec(move misc_ch)
+    }
+}
+
+test "normal mode hints advertise shift-drag text selection" {
+    // Mouse reporting stays on for clicks/wheel, so a plain drag goes
+    // to ghw; selection is the terminal's Shift+drag bypass (VTE/Ptyxis
+    // hardcode it). The hint must be discoverable in both panes.
+    for pane in [Pane.Repos, Pane.Workflows] {
+        let hints = hints_for(UiMode.Normal, pane, false, RunLevel.Jobs)
+        let found = false
+        for h in hints {
+            if h.key == "Shift+drag" {
+                found = true
+                assert h.label.contains("copy")
+            }
+        }
+        assert found
+    }
+}
+
 test "tui load requests coalesce to the newest repo" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         http.ClientStubCtrl.on_get("/users/anomalyco/repos", 200, "[{\"name\":\"blood\",\"full_name\":\"anomalyco/blood\",\"private\":false,\"default_branch\":\"dev\"},{\"name\":\"other\",\"full_name\":\"anomalyco/other\",\"private\":false,\"default_branch\":\"main\"}]")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/workflows", 200, "{\"total_count\":0,\"workflows\":[]}")
@@ -3591,7 +4445,7 @@ test "tui load requests coalesce to the newest repo" {
 }
 
 test "tui running jobs window shows every repo's running jobs and drills to step logs" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs", 200, "{\"total_count\":2,\"workflow_runs\":[{\"id\":55,\"name\":\"CI\",\"workflow_id\":7,\"status\":\"in_progress\",\"conclusion\":null,\"head_branch\":\"main\",\"head_sha\":\"abcdef1234567\",\"event\":\"push\",\"html_url\":\"https://github.com/anomalyco/blood/actions/runs/55\",\"created_at\":\"2026-01-01T00:00:00Z\",\"run_number\":9},{\"id\":54,\"name\":\"CI\",\"workflow_id\":7,\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\",\"event\":\"push\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs/55/jobs", 200, "{\"total_count\":3,\"jobs\":[{\"id\":99,\"run_id\":55,\"name\":\"build\",\"status\":\"in_progress\",\"conclusion\":null,\"html_url\":\"\",\"steps\":[{\"name\":\"Set up job\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":1},{\"name\":\"Checkout\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":2},{\"name\":\"Build\",\"status\":\"in_progress\",\"conclusion\":null,\"number\":3}]},{\"id\":98,\"run_id\":55,\"name\":\"cleanup\",\"status\":\"completed\",\"conclusion\":\"success\",\"html_url\":\"\",\"steps\":[{\"name\":\"Clean\",\"status\":\"completed\",\"conclusion\":\"success\",\"number\":1}]},{\"id\":97,\"run_id\":55,\"name\":\"package\",\"status\":\"queued\",\"conclusion\":null,\"html_url\":\"\",\"steps\":[]}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/other/actions/runs", 200, "{\"total_count\":1,\"workflow_runs\":[{\"id\":77,\"name\":\"Deploy\",\"workflow_id\":9,\"status\":\"in_progress\",\"conclusion\":null,\"head_branch\":\"main\",\"head_sha\":\"1234567\",\"event\":\"push\",\"created_at\":\"2026-01-01T00:00:00Z\",\"run_number\":4}]}")
@@ -3678,7 +4532,7 @@ test "tui running jobs window shows every repo's running jobs and drills to step
 }
 
 test "tui clicks stay inside the clicked panel" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let repos: Vec<Repo> = []
         let workflows: Vec<Workflow> = []
         for i in 0..30u64 {
@@ -3716,7 +4570,7 @@ test "tui clicks stay inside the clicked panel" {
 }
 
 test "tui inputs fetch follows the latest workflow selection" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/workflows", 200, "{\"total_count\":2,\"workflows\":[{\"id\":7,\"name\":\"CI\",\"path\":\".github/workflows/ci.yml\",\"state\":\"active\"},{\"id\":8,\"name\":\"Release\",\"path\":\".github/workflows/release.yml\",\"state\":\"active\"}]}")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/ci.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        description: CI env\n        default: from-ci\n")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/contents/.github/workflows/release.yml", 200, "on:\n  workflow_dispatch:\n    inputs:\n      channel:\n        description: Release channel\n        default: from-release\n")
@@ -3750,7 +4604,7 @@ test "tui inputs fetch follows the latest workflow selection" {
 }
 
 test "tui late completions do not hijack navigation" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -3790,7 +4644,7 @@ test "tui late completions do not hijack navigation" {
 }
 
 test "tui workflow load queue failure does not stick loading" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -3808,7 +4662,7 @@ test "tui workflow load queue failure does not stick loading" {
 }
 
 test "tui esc cancels pending trigger and empty selection clears workflows" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -3837,7 +4691,7 @@ test "tui esc cancels pending trigger and empty selection clears workflows" {
 }
 
 test "tui entering branch picker from a custom ref picks the first branch" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -3862,7 +4716,7 @@ test "tui entering branch picker from a custom ref picks the first branch" {
 }
 
 test "tui trigger form spacing on tall terminals" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -3897,7 +4751,7 @@ test "tui trigger form spacing on tall terminals" {
 }
 
 test "tui scan failures are status notes unless nothing loaded" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -3935,7 +4789,7 @@ test "tui scan failures are status notes unless nothing loaded" {
 }
 
 test "tui log viewer up and down move the window on every press" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
         let work_ch = std.sync.Channel.new<LoadRequest>(16)
@@ -4091,6 +4945,23 @@ test "every palette meets its contrast floors" {
         assert contrast_ok(pal.warn, pal.overlay, 4.5, "$slug warn/overlay")
         assert contrast_ok(pal.danger, pal.base, 4.5, "$slug danger/base")
         assert contrast_ok(pal.danger, pal.overlay, 4.5, "$slug danger/overlay")
+        // The hardware text caret sits on the inputs' sunken ground in
+        // the palette's text ink (see ThemeChoice.cursor_color): it must
+        // clear AAA there in every palette, Solarized Light included.
+        assert contrast_ok(ThemeChoice.cursor_color(choice), pal.sunken, 7.0, "$slug cursor/sunken")
+    }
+}
+
+test "text caret colour follows the palette" {
+    // Solarized Light's text ink on its near-white input ground: the
+    // sequence that replaces the terminal default (near-white, hence
+    // invisible there).
+    assert ThemeChoice.cursor_color(ThemeChoice.SolarizedLight) == 0x073642u32
+    assert cursor_color_seq(ThemeChoice.SolarizedLight, .Truecolor) == "\u{1b}]12;#073642\u{7}"
+    assert cursor_color_seq(ThemeChoice.Dark, .Truecolor) == "\u{1b}]12;#dee2e7\u{7}"
+    assert cursor_color_seq(ThemeChoice.Dark, .Mono) == ""
+    for choice in THEME_CHOICES {
+        assert ThemeChoice.cursor_color(choice) == ThemeChoice.palette(choice).text
     }
 }
 
@@ -4115,7 +4986,7 @@ test "palettes stay distinct at reduced colour depths" {
 }
 
 test "trigger form and inputs text follow the palette, not the runtime theme" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -4162,7 +5033,7 @@ test "theme choice reads the environment and defaults to dark" {
 }
 
 test "tui T cycles palettes and the header and frame follow" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let repo = Repo { full_name: "anomalyco/blood", name: "blood", default_branch: "dev", is_private: false, html_url: "", description: .None }
         let state = GhwState.new(move cfg, [repo], .Some("anomalyco"), 0)
@@ -4223,7 +5094,7 @@ test "status colours follow the conclusion, then the live status" {
 }
 
 test "tui x twice cancels the selected job run and refreshes" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks } {
         http.ClientStubCtrl.on_post("/repos/anomalyco/blood/actions/runs/55/cancel", 202, "")
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/runs", 200, "{\"total_count\":1,\"workflow_runs\":[{\"id\":55,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"cancelled\",\"head_branch\":\"main\"}]}")
         let cfg = Config { base: "https://api.github.com", token: "" }
@@ -4274,7 +5145,7 @@ test "tui x twice cancels the selected job run and refreshes" {
 }
 
 test "tui cancel with no job selected is an error, and a failed cancel reports its run" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
         let work_ch = std.sync.Channel.new<LoadRequest>(16)
@@ -4305,7 +5176,7 @@ test "tui cancel with no job selected is an error, and a failed cancel reports i
 }
 
 test "tui log footer shows the visible line position" {
-    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test, std.sys.Stdio.Capture } {
         let cfg = Config { base: "https://api.github.com", token: "" }
         let state = GhwState.new(move cfg, [], .Some("anomalyco"), 0)
         let work_ch = std.sync.Channel.new<LoadRequest>(16)

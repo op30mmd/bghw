@@ -437,6 +437,158 @@ pub fn error_message(body: str) -> str {
     }
 }
 
+/// Extra detail budget for a GitHub error body: its `errors[].message`
+/// entries are the actionable part of a 422. Returns "" when there are
+/// none (the common case) or the body does not parse that way.
+priv fn error_details(body: str) -> str {
+    let got = try {
+        error_details_inner(body)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match got {
+        .Some(d) => d,
+        .None => "",
+    }
+}
+
+priv fn error_details_inner(body: str) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let arr = root.opt_field("errors")?
+    let out: Vec<str> = []
+    match arr {
+        .Some(field) => {
+            let items = field
+            while items.next_elem()? is .Some(el) {
+                match el.opt_str("message")? {
+                    .Some(m) => {
+                        if m.len() > 0 {
+                            out.push(m)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    if out.len() == 0 {
+        .None
+    } else {
+        .Some(std.text.join(out, "; "))
+    }
+}
+
+/// The short, TUI-sized message for one GitHub API error status: a
+/// fixed custom line per code (every status ghw can hit, plus a
+/// class fallback for anything unlisted), with GitHub's own `message`
+/// — and, for a 422, its `errors[].message` detail — appended only
+/// when it fits the remaining budget. The request URL is never
+/// included, so the line fits one status row at any terminal width
+/// ghw supports. `body` may be empty or non-JSON (bare 5xx pages).
+pub fn api_error_text(status: u16, body: str) -> str {
+    let custom = api_error_custom(status, body)
+    // Full line is "<status>: <custom> — <detail>" (em-dashes are
+    // 3 bytes in UTF-8, as is the clipping ellipsis): reserve the
+    // status, both separators and the ellipsis, so the total byte
+    // length never exceeds 96.
+    let status_len = "${status}".len()
+    let prefix_len = status_len + 2 + custom.len() + 5 + 3
+    let budget = 96u64.saturating_sub(prefix_len)
+    let detail = error_message(body)
+    let extra = error_details(body)
+    let with_detail = if extra.len() > 0 {
+        if detail.len() > 0 && detail != "no response body" {
+            "$detail: $extra".clone()
+        } else {
+            extra.clone()
+        }
+    } else {
+        detail.clone()
+    }
+    if with_detail.len() == 0 || with_detail == "no response body" {
+        return "$status: $custom".clone()
+    }
+    if with_detail.len() <= budget {
+        return "$status: $custom — $with_detail".clone()
+    }
+    // Over budget: keep a clipped tail of GitHub's message so the
+    // actionable part (often at the end) is not lost entirely. The
+    // cut floors to a scalar boundary, which can only shorten the
+    // tail, never lengthen it past the budget.
+    if budget >= 8 {
+        let tail_start = with_detail.len() - budget
+        let cut = if with_detail.is_char_boundary(tail_start) { tail_start } else { with_detail.floor_char_boundary(tail_start) }
+        return "$status: $custom — …${with_detail[cut..]}".clone()
+    }
+    "$status: $custom".clone()
+}
+
+/// The fixed custom line for one status (see [[api_error_text]]).
+/// 403 splits in two: GitHub answers a secondary rate limit with a
+/// 403 whose message names the limit, while a plain 403 is a denial.
+priv fn api_error_custom(status: u16, body: str) -> str {
+    match status {
+        301u16 => "moved permanently",
+        302u16 => "redirect, no Location",
+        303u16 => "see other, no Location",
+        307u16 => "temporary redirect, no Location",
+        308u16 => "permanent redirect, no Location",
+        400u16 => "bad request",
+        401u16 => "bad credentials — check token",
+        403u16 => {
+            let msg = error_message(body)
+            if msg.contains("secondary rate limit") || msg.contains("abuse detection") {
+                "rate limited — wait, then retry"
+            } else if msg.contains("rate limit") {
+                "rate limited — wait, then retry"
+            } else {
+                "forbidden — no access"
+            }
+        },
+        404u16 => "not found — check owner/repo",
+        405u16 => "method not allowed",
+        406u16 => "not acceptable",
+        409u16 => "conflict — already exists or changed",
+        410u16 => "gone",
+        411u16 => "length required",
+        412u16 => "precondition failed",
+        413u16 => "payload too large",
+        414u16 => "URI too long",
+        415u16 => "unsupported media type",
+        416u16 => "range not satisfiable",
+        422u16 => "unprocessable — check inputs",
+        426u16 => "upgrade required",
+        428u16 => "precondition required",
+        429u16 => "too many requests — slow down",
+        431u16 => "headers too large",
+        451u16 => "unavailable for legal reasons",
+        500u16 => "GitHub server error — retry",
+        501u16 => "not implemented",
+        502u16 => "bad gateway — retry",
+        503u16 => "service unavailable — retry",
+        504u16 => "gateway timeout — retry",
+        _ => {
+            if status >= 500u16 {
+                "GitHub server error — retry"
+            } else if status >= 400u16 {
+                "request rejected"
+            } else if status >= 300u16 {
+                "redirect, no Location"
+            } else {
+                "unexpected status"
+            }
+        },
+    }
+}
+
+/// The short Failure message for a non-2xx API response (see
+/// [[api_error_text]]). No URL: it must fit the TUI status line, and
+/// log-download URLs carry signed credentials.
+priv fn api_failure(status: u16, body: str) -> Failure {
+    Failure { message: api_error_text(status, body) }
+}
+
 priv fn execute_checked(move req: http.ClientRequest) -> (u16, str) needs { http.Client } fails { Failure } {
     let url = req.url.clone()
     let resp = try {
@@ -457,8 +609,7 @@ priv fn execute_checked(move req: http.ClientRequest) -> (u16, str) needs { http
         },
     }
     if status < 200 || status > 299 {
-        let msg = short_text(error_message(body), 240)
-        fail Failure { message: "GitHub API $status for $url: $msg" }
+        fail api_failure(status, body)
     }
     (status, body)
 }
@@ -510,12 +661,11 @@ priv fn api_get_bytes_follow(cfg: Config, path: str) -> Vec<u8> needs { http.Cli
             }
         }
         let (status, headers, body) = execute_raw(move req)?
-        let shown_url = display_url(url)
         if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
             match headers.get("Location") {
                 .Some(loc) => {
                     if loc.len() == 0 {
-                        fail Failure { message: "GitHub API $status for $shown_url: empty redirect Location" }
+                        fail Failure { message: "$status: ${api_error_custom(status, "")} — empty redirect Location" }
                     }
                     if hops >= 5 {
                         let shown_loc = display_url(loc)
@@ -523,12 +673,11 @@ priv fn api_get_bytes_follow(cfg: Config, path: str) -> Vec<u8> needs { http.Cli
                     }
                     continue(loc, false, hops + 1)
                 },
-                .None => fail Failure { message: "GitHub API $status for $shown_url: redirect without a Location header" },
+                .None => fail api_failure(status, ""),
             }
         }
         if status < 200 || status > 299 {
-            let msg = short_text(error_message(std.text.from_utf8_lossy(body.clone())), 240)
-            fail Failure { message: "GitHub API $status for $shown_url: $msg" }
+            fail api_failure(status, std.text.from_utf8_lossy(body.clone()))
         }
         break body
     }
@@ -1263,8 +1412,8 @@ pub fn fetch_step_logs(cfg: Config, owner: str, repo: str, job_id: u64, step_num
         api_get_bytes_follow(cfg, path)?
     } catch {
         Failure { message } => {
-            if message.starts_with("GitHub API 404 for ") {
-                fail Failure { message: "logs are not available for step $step_number of job $job_id yet (GitHub returned 404): GitHub only publishes a step's log after the step completes; if the step has completed, its log may have expired" }
+            if message.starts_with("404: ") {
+                fail Failure { message: "step $step_number logs not ready — available after the step completes" }
             }
             fail Failure { message }
         },
@@ -1697,6 +1846,58 @@ test "extracts an api error message" {
     assert error_message("oops") == "oops"
 }
 
+test "api errors have short custom messages for every status" {
+    // Every status ghw can hit, with a representative body: the line
+    // must stay within the TUI budget and carry the custom text.
+    let cases: [(u16, str, str); 29] = [
+        (301u16, "", "moved permanently"),
+        (302u16, "", "redirect, no Location"),
+        (303u16, "", "see other, no Location"),
+        (307u16, "", "temporary redirect, no Location"),
+        (308u16, "", "permanent redirect, no Location"),
+        (400u16, "{\"message\":\"Bad Request\"}", "bad request"),
+        (401u16, "{\"message\":\"Bad credentials\"}", "bad credentials"),
+        (403u16, "{\"message\":\"Forbidden\"}", "forbidden"),
+        (403u16, "{\"message\":\"You have triggered an abuse detection mechanism\"}", "rate limited"),
+        (404u16, "{\"message\":\"Not Found\"}", "not found"),
+        (405u16, "{\"message\":\"Method Not Allowed\"}", "method not allowed"),
+        (409u16, "{\"message\":\"Conflict\"}", "conflict"),
+        (410u16, "{\"message\":\"Gone\"}", "gone"),
+        (422u16, "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Release\",\"field\":\"tag_name\",\"message\":\"tag_name is not valid\"}]}", "unprocessable"),
+        (429u16, "{\"message\":\"Too Many Requests\"}", "too many requests"),
+        (451u16, "{\"message\":\"Unavailable For Legal Reasons\"}", "legal reasons"),
+        (500u16, "Internal Server Error", "server error"),
+        (502u16, "Bad Gateway", "bad gateway"),
+        (503u16, "{\"message\":\"Service Unavailable\"}", "service unavailable"),
+        (504u16, "Gateway Timeout", "gateway timeout"),
+        (418u16, "{\"message\":\"I'm a teapot\"}", "request rejected"),
+        (499u16, "", "request rejected"),
+        (599u16, "", "server error"),
+        (302u16, "{\"message\":\"Found\"}", "redirect, no Location"),
+        (401u16, "", "bad credentials"),
+        (500u16, "", "server error"),
+        (403u16, "{\"message\":\"API rate limit exceeded for user ID 1.\"}", "rate limited"),
+        (422u16, "{\"message\":\"Workflow does not have workflow_dispatch trigger\"}", "unprocessable"),
+        (409u16, "{\"message\":\"a very long conflict message that keeps describing the same resource state mismatch in painful detail for many more words than any terminal row can hold at once\"}", "conflict"),
+    ]
+    for (status, body, want) in cases {
+        let text = api_error_text(status, body)
+        if text.len() > 96 {
+            dbg("api error for $status too long (${text.len()}): $text")
+        }
+        assert text.len() <= 96
+        assert text.starts_with("$status: ")
+        assert text.contains(want)
+        assert !text.contains("http")
+        assert !text.contains("api.github.com")
+    }
+    // GitHub detail survives when it fits; 422 errors[] detail too.
+    assert api_error_text(404u16, "{\"message\":\"Not Found\"}") == "404: not found — check owner/repo — Not Found"
+    assert api_error_text(422u16, "{\"message\":\"Workflow does not have workflow_dispatch trigger\"}").contains("workflow_dispatch")
+    assert api_error_text(422u16, "{\"message\":\"Validation Failed\",\"errors\":[{\"message\":\"tag_name is not valid\"}]}").contains("tag_name is not valid")
+    assert api_error_text(401u16, "").len() <= 96
+}
+
 test "parses workflow_dispatch inputs from yaml" {
     let text = """
 name: CI
@@ -1966,8 +2167,9 @@ test "reports step logs as unavailable while the step runs" {
         http.ClientStubCtrl.on_get("/repos/anomalyco/blood/actions/jobs/99/steps/3/logs", 404, "{\"message\":\"Not Found\"}")
         let cfg = Config { base: "https://api.github.com", token: "" }
         let result = try { fetch_step_logs(cfg, "anomalyco", "blood", 99, 3)?; "" } catch { Failure { message } => message }
-        assert result.contains("not available for step 3")
-        assert result.contains("only publishes a step's log after the step completes")
+        assert result.contains("step 3 logs not ready")
+        assert result.contains("after the step completes")
+        assert result.len() <= 96
     }
 }
 
